@@ -1,0 +1,142 @@
+{
+  "manifest": "/home/shreyas/gym-station/ai/generated/vl53l9_windows_10p_16cls_stitched_mask/manifest.json",
+  "manifest_sha256": "4dffc4fffe02888ab29c9a6d256b5383b8589013c9a482f068d067ad26925873",
+  "device": "cuda",
+  "classes": [
+    "biceps_curl",
+    "chest_fly",
+    "cross_body_hammer_curl",
+    "forward_lunge",
+    "front_raise",
+    "goblet_squat_hold",
+    "idle_background",
+    "lateral_drag_curl",
+    "lateral_raise",
+    "reverse_fly",
+    "shoulder_press",
+    "simple_standing",
+    "squat",
+    "static_lunge_hold",
+    "straight_leg_deadlift_glute_bridge",
+    "y_raise"
+  ],
+  "input_shape": [
+    1,
+    32,
+    3,
+    86,
+    39
+  ],
+  "parameters": 75312,
+  "estimated_macs": 13099008,
+  "session_counts": {
+    "train": 482,
+    "val": 122
+  },
+  "windows": {
+    "train": 16251,
+    "val": 4190
+  },
+  "train_class_counts": {
+    "biceps_curl": 1135,
+    "chest_fly": 1082,
+    "cross_body_hammer_curl": 1133,
+    "forward_lunge": 1040,
+    "front_raise": 1082,
+    "goblet_squat_hold": 544,
+    "idle_background": 869,
+    "lateral_drag_curl": 1017,
+    "lateral_raise": 1113,
+    "reverse_fly": 1117,
+    "shoulder_press": 1084,
+    "simple_standing": 1085,
+    "squat": 826,
+    "static_lunge_hold": 855,
+    "straight_leg_deadlift_glute_bridge": 1147,
+    "y_raise": 1122
+  },
+  "class_weights": {
+    "biceps_curl": 0.934226393699646,
+    "chest_fly": 0.9568336009979248,
+    "cross_body_hammer_curl": 0.9350506067276001,
+    "forward_lunge": 0.9759630560874939,
+    "front_raise": 0.9568336009979248,
+    "goblet_squat_hold": 1.3494309186935425,
+    "idle_background": 1.0676777362823486,
+    "lateral_drag_curl": 0.986937403678894,
+    "lateral_raise": 0.9434143304824829,
+    "reverse_fly": 0.941723644733429,
+    "shoulder_press": 0.9559504985809326,
+    "simple_standing": 0.9555099010467529,
+    "squat": 1.0951157808303833,
+    "static_lunge_hold": 1.0763834714889526,
+    "straight_leg_deadlift_glute_bridge": 0.9293265342712402,
+    "y_raise": 0.9396229386329651
+  },
+  "depth_mode": "absolute",
+  "relative_depth": null,
+  "augmentation": {
+    "depth_span_mm": 2700.0,
+    "invalid_fill": 0.0,
+    "flip_p": 0.5,
+    "jitter_mm": 20,
+    "max_shift_px": 3,
+    "max_temporal_shift": 2,
+    "frame_dropout": 0.04,
+    "depth_offset_mm": 150.0,
+    "scale_jitter": 0.1,
+    "pixel_dropout": 0.0,
+    "region_dropout_prob": 0.0
+  },
+  "stability": {
+    "scheduler": "CosineAnnealingLR",
+    "min_lr": 1e-05,
+    "weight_decay": 0.001,
+    "dropout": 0.25,
+    "label_smoothing": 0.05,
+    "batch_norm_momentum": 0.05
+  },
+  "hyperparameters": {
+    "epochs": 40,
+    "batch_size": 32,
+    "num_workers": 2,
+    "cpu_threads": 4,
+    "lr": 0.001,
+    "seed": 42,
+    "device": "cuda",
+    "dropout": 0.25,
+    "weight_decay": 0.001,
+    "depth_mode": "absolute",
+    "depth_offset_mm": 150.0,
+    "spatial_shift_px": 3,
+    "scale_jitter": 0.1,
+    "pixel_dropout": 0.0,
+    "region_dropout_prob": 0.0,
+    "supcon_weight": 0.0,
+    "supcon_temp": 0.07,
+    "subject_balanced_batches": false,
+    "teacher_motion_delta": false,
+    "teacher_checkpoint": null,
+    "kd_alpha": 0.5,
+    "kd_temp": 2.0,
+    "motion_stride": 6,
+    "ema_decay": 0.99
+  },
+  "motion_stride": 6,
+  "ema_decay": 0.99,
+  "stitched_input": {
+    "input_shape": [
+      1,
+      32,
+      3,
+      86,
+      39
+    ],
+    "geometry": {
+      "overlap_rows_px": 22,
+      "sensor_b_dx_px": 3,
+      "stitch_blend_mode": "depth_gated_blend"
+    },
+    "motion_stride": 6
+  }
+}

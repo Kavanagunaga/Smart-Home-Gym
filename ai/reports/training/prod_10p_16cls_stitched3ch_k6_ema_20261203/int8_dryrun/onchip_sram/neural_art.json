@@ -1,0 +1,8 @@
+{
+  "Profiles": {
+    "sram_only": {
+      "memory_pool": "./stm32n6_sram.mpool",
+      "options": "--native-float --cache-maintenance --enable-virtual-mem-pools --Os --Oauto-sched --enable-epoch-controller"
+    }
+  }
+}
