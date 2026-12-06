@@ -1,0 +1,46 @@
+# D1A/D1B manual bring-up
+
+The D1 target verifies volatile addressing, firmware boot, calibration and independent standby access for two STEVAL-VL53L9 boards. D1A selects one connector branch and D1B selects both. A read-only four-byte model-ID DMA transfer exercises each selected sensor's receive path while in standby. Frame start, trigger, ACK and transform are reserved for the D1C acquisition test after D1B passes on hardware.
+
+## Firmware and build
+
+D1 uses the Stage 4 secure RAM linker and TIM14/AP_CLK setup. Its generated sources leave the validated targets in place. The pre-D1 captures record 768 complete frames at 25.56 fps for the 30-second E3 run and 1,535 at 25.57 fps for the 60-second run, with zero reported loss or CRC rejections. The existing E3 firmware and trusted timing/transport paths are the comparison point for D1C. See [30-second E3 log](../e3_trigger_20261119-131726_stats.jsonl) and [60-second E3 log](../e3_moving_20261119-132240_stats.jsonl).
+
+- D1 leaves both XSHUT signals low through startup and waits for a UART key. The one selected test per reset starts from both low and checks NACK at 0x29, 0x2A and 0x2B. It releases one sensor, waits the existing 50 ms startup interval, requires the documented model ID and ready-to-boot FSM, then applies AN6304 through the installed volatile register helper. After each move it checks address/instance on the new address and requires an address-only NACK at 0x29 before releasing the next sensor. An ACK, timeout or non-ANACK HAL error fails closed. There are no address sweeps. See [board adapter](../platform/FSBL/dual_d1/Src/d1_board.c), [control sequence](../platform/FSBL/dual_d1/Src/d1_control.c) and [AN6304 §2.5](https://www.st.com/resource/en/application_note/an6304-connecting-multiple-vl53l9cx-devices-on-a-single-host-stmicroelectronics.pdf#page=6).
+- DAA uses 7-bit addresses 0x2A/0x2B and expected IDs 1/2 regardless of arbitration order. Only the first polling call requests RSTDAA. It checks total responders, unique instance IDs, HAL errors and terminal HAL_OK. Full PIDs are logged after DAA completes. It checks the two identities at their assigned dynamic addresses and boots and reads 2,332 calibration bytes per sensor into separate contexts. After both boots it checks each identity again with the other still awake, including a fresh DMA probe and sensor standby status.
+- D1 retains the Stage 4 200 MHz I3C1 kernel, nominal 1 MHz startup/DAA and 12.5 MHz SDR bit timings. Its private startup and SDR overlays use BusFreeDuration 0x33 for the mixed bus. At 200 MHz and hold time 1.5 cycles, [(51+1)×2−1.5]×5 ns gives 512.5 ns nominal bus-free time for the fitted Fm+ EEPROMs, up from 392.5 and 402.5 ns in the original 0x27/0x28 settings. Measure actual timing and signal levels before moving off the bench. See [generated-source rules](../platform/FSBL/dual_d1/overlay.py), [AN5879 timing](https://www.st.com/resource/en/application_note/an5879-introduction-to-i3c-for-stm32-mcus-stmicroelectronics.pdf) and [M24C64-DF datasheet](https://www.st.com/resource/en/datasheet/m24c64-df.pdf).
+- D1 uses one controller-owned DMA completion flag and one persistent controller transfer context. Each prepare ties the isolated RX buffer to that sensor descriptor until verified completion and cache handback. EXTI9 and EXTI0 separately record falling-edge generations and ticks in RAM. Standby logs give a passive snapshot. D1C will exercise fresh IRQ generation, real frame ownership and per-sensor trigger/ACK deadlines. On active-test failure, D1 records the phase and I3C/control/RX error codes, drives both XSHUTs low and stops. If DMA retirement was uncertain, its storage stays reserved until MCU reset. No driver transfer runs after that failure.
+
+From the project root.
+
+```bash
+make -C platform/FSBL/ranging_multi_i3c_d1 -j4 all
+python3 tests/dual_d1/run_tests.py
+```
+
+The installed GNU Tools for STM32 14.3.1 build completed with zero errors and the two inherited HAL DMA extended-driver warnings at `stm32n6xx_hal_dma_ex.c:2388` and `:4525`. ELF text is 76,420 bytes, data 200 bytes and reported BSS 1,022,812 bytes including the 800 KiB heap and 192 KiB stack reservations. Vector address is 0x34180400, entry is 0x3418EF99, and the two DMA probe lines occupy 64 aligned bytes at 0x341936C0 in AXISRAM2. Persistent transfer storage is 448 bytes. No Ethernet DMA region is needed in D1. D-cache remains enabled.
+
+- [ELF](../platform/FSBL/ranging_multi_i3c_d1/vl53l9-nucleo-n657_D1.elf) and [MAP](../platform/FSBL/ranging_multi_i3c_d1/vl53l9-nucleo-n657_D1.map)
+- [D1 ST-LINK workspace](../dual-d1.code-workspace)
+- [Exact added source diff](../.backups/dual_d1_baseline_20261119T145336Z/source_changes.patch) and [generated overlays compared with their inputs](../.backups/dual_d1_baseline_20261119T145336Z/generated_changes.patch)
+- [Pre-D1 manifest](../.backups/dual_d1_baseline_20261119T145336Z/baseline_manifest.json), [archive checksum](../.backups/dual_d1_baseline_20261119T145336Z/archive.sha256) and [build verification](../.backups/dual_d1_baseline_20261119T145336Z/verification.json)
+
+17 D1 host regressions passed under ASan/UBSan. The controller tests use the installed address helper and modeled sensors and HAL. The shared-owner test compiles the actual private transport and proves that neither the other descriptor nor hardware still in flight can release or reuse an owned allocation. The 27 existing Stage 3 I3C lifetime/cache and 15 E3 trigger regressions also passed. The pre-D1 backup archives 3,746 files and their modes, including all pre-existing firmware builds and E3 recordings.
+
+## Manual RAM-load and acceptance
+
+1. Follow the [bench wiring and power checklist](D1_WIRING_AUDIT.md) using short wires, at confirmed 3.3 V host logic and a qualified supply. Verify both XSHUT signals stay low through reset and verify AP_CLK and I3C levels at the receivers. Keep the NUCLEO in its existing development boot setup. Record board markings, wiring lengths and supply readings.
+2. Open `dual-d1.code-workspace`. Select **D1A/D1B dual sensor identity RAM (ST-LINK)** with the D1 ELF. It uses SWD, secure Cortex-M55, AP1, connect under reset and no external loader. Load into RAM manually and Continue from `main`. Open the ST-LINK serial port at **921600 baud, 8N1**, with no flow control. For example, if the port is `/dev/ttyACM0`, capture in one terminal and send the selected key from another after the prompt.
+
+   ```bash
+   stty -F /dev/ttyACM0 921600 cs8 -cstopb -parenb -ixon -ixoff -crtscts raw -echo
+   cat /dev/ttyACM0 | tee "d1_$(date +%Y%m%d-%H%M%S)_uart.txt"
+   ```
+
+   Wait for `[D1] both XSHUT low`. To select A, use `printf a > /dev/ttyACM0`. Substitute `b` for B or `d` for both. Each test requires a fresh RAM boot/reset. Confirm the port is the NUCLEO before sending.
+3. **D1A A branch.** With power off, connect A alone using its table entries. Boot D1 and send `a`. Require only ID A, address 0x2A, instance 1, one PID, one boot/calibration and one standby record with `dma_verified=1`. Require `[D1 PASS] mask=0x1 standby=1 i3c=0x0`. Repeat with only B using its pins and key `b`. Require address 0x2B, instance 2 and mask 0x2. Probe each reset signal so cable swaps and ineffective XSHUT can be identified.
+4. **D1B shared bus.** After both solo passes, power off, connect both boards and qualify the shared harness. Boot and send `d`. Logic-analyzer capture should show A moved and verified, 0x29 NACK, then B enabled and moved, 0x29 NACK again, and then one RSTDAA/ENTDAA transaction assigning the respective addresses. Require two distinct PIDs with instances 1 and 2, both boot and calibration results, and both standby readbacks with `fsm=2 cmd=0 cmd_error=0 ready=0x00 sensor_error=0x00 fw_error=0x0000 dma_verified=1`. Finish at `[D1 PASS] mask=0x3 standby=1 i3c=0x0`. Keep the complete UART and bus capture. Repeat from a cold start to verify volatile provisioning.
+5. If a test fails, retain the first `[D1 PROBE]` or `[D1 FAIL]` record and check both sensor-side XSHUTs went low. A legacy failure calls for checking XSHUT order, AP_CLK and open-drain signal integrity. A DAA failure calls for comparing the last payload, instance and address handoff. A DMA-only failure calls for checking the controller and both DMA channel status/error fields. Stop the test and inspect the cause before another run. No in-place retry or automatic sensor restart occurs.
+6. Authorize **D1C** after both solo runs, repeated dual runs, verified independent XSHUT, distinct PIDs and successful independent standby/DMA reads. D1C should have explicit A-only, B-only and A-then-B one-shot modes. For each, capture a real 54×42 ZF32 frame, log the sensor-specific counter and timestamp, IRQ generation, DMA finish, FRAME_READY/ACK release, center and 3×3 ROI, and CRC of the original 9,072 bytes. The same numeric counter may appear on both devices, so identify a frame by sensor ID plus its own counter. Confirm optical separation and physical orientation as separate tests before attempting simultaneous ranging or stitching.
+
+Rollback to single sensor by powering down, restoring the original A-only wiring and manually loading the preserved Stage 4 or E3 ELF from its own workspace. Existing captures are available for comparison. D1A/D1B bench acceptance is pending.
