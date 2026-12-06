@@ -1,0 +1,270 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <setjmp.h>
+#ifdef HAVE_GATE
+#include "e3_sensor.h"
+#include "vl53l9.h"
+#include "vl53l9_reg.h"
+#endif
+
+#define CONF_DEVICE_ID 0
+#define PERIOD 33333U
+uint32_t SystemCoreClock = 1000000U;
+static uint32_t now, epoch, trigger_done, minimum_gap, previous_ack, minimum_post_ack;
+static uint32_t captures, services, calls, ready_in, stopped_cycles;
+static uint32_t active_at, release_in, accepted, status_reads;
+static uint8_t errors, command_error, pin = 1, ready;
+static bool pending, triggered, edge_delivered, release_pending, fault, fail_during_service;
+static bool model_miss, no_frame, immediate_irq, stuck_clock;
+static bool ready_stuck_high;
+static jmp_buf terminal;
+
+typedef enum { PLATFORM_GPIO_IT_EVT, PLATFORM_I3C_IBI_EVT, PLATFORM_I3C_DMA_RX_EVT,
+               PLATFORM_I3C_DAA_EVT, PLATFORM_CAM_PIPE_FRAME_EVT } platform_event_t;
+typedef struct {uint32_t count;} pd9_sample_t;
+typedef struct {int bus;} vl53l9_device_t;
+typedef int i3c_instance_t;
+static vl53l9_device_t device;
+static struct {uint32_t generation; uint8_t id; bool armed;} g_pd9_frame;
+static volatile struct {uint32_t count;} g_pd9_irq_diag;
+static volatile bool g_irq_evt[1], g_i3c_ibi_evt[1], g_i3c_daa_evt[1],
+                     g_i3c_dma_rx_evt[1], g_cam_pipe_frame_evt;
+static struct {bool active, wait_seen; uint8_t id; int wait_rc; uint32_t wait_timeout_ms;
+               pd9_sample_t wait_return;} g_stream_diag;
+
+uint32_t HAL_GetTick(void) { return 370U+(uint32_t)(now-epoch)/1000U; }
+uint32_t platform_profiler_get_timestamp(void) { return stuck_clock ? stopped_cycles : now; }
+static uint32_t __get_PRIMASK(void) {return 0;}
+static void __disable_irq(void) {}
+static void __set_PRIMASK(uint32_t value) {(void)value;}
+static vl53l9_device_t *vl53l9_get_device(uint8_t id) {assert(id==0); return &device;}
+static i3c_instance_t _get_i3c_instance(int bus) {return bus;}
+static pd9_sample_t _stream_diag_sample(void) {return (pd9_sample_t){g_pd9_irq_diag.count};}
+static bool _timeout_expire(uint32_t start, uint32_t timeout) {
+    return (uint32_t)(HAL_GetTick()-start)>=timeout;
+}
+
+static void update(void) {
+    if (release_pending && (uint32_t)(now - previous_ack) >= release_in) {
+        pin = 1;
+        if (!ready_stuck_high) ready = 0;
+        release_pending = false;
+    }
+    if (triggered && !edge_delivered && (uint32_t)(now - active_at) >= ready_in) {
+        pin = 0;
+        ready = 1;
+        if (!model_miss) ++g_pd9_irq_diag.count;
+        edge_delivered = true;
+    }
+}
+
+void eth_e3_service(void) {
+    ++services;
+    now += 10;
+    update();
+    if (fail_during_service) fault = true;
+}
+
+bool eth_e3_failed(void) { return fault; }
+void eth_e3_sensor_error(void) {}
+static void vl53l9_app_handle_error(void) { longjmp(terminal, 1); }
+static uint8_t *buffer_get_data(void *buf, unsigned i) { (void)i; return buf; }
+static void platform_stream_diag_begin(uint8_t id, uint32_t captured, uint32_t processed) {
+    (void)captured; (void)processed;
+    g_stream_diag.active = true; g_stream_diag.id = id; g_stream_diag.wait_seen = false;
+}
+static int platform_arm_frame_ready(uint8_t id) {
+    g_pd9_frame.generation = g_pd9_irq_diag.count;
+    g_pd9_frame.id = id;
+    g_pd9_frame.armed = pin;
+    pending = false;
+    return pin ? 0 : -3;
+}
+static void platform_stream_diag_wait_return(int rc) { (void)rc; }
+static void platform_stream_diag_dump(void) {}
+/* WAIT */
+
+#ifdef HAVE_GATE
+void e3_sensor_sample_pd9(e3_pd9_sample_t *sample) {
+    *sample = (e3_pd9_sample_t){.cycles=platform_profiler_get_timestamp(), .tick_ms=HAL_GetTick(),
+                               .generation=g_pd9_irq_diag.count,
+                               .pin=pin, .pending=pending, .irq_cycles=active_at+ready_in};
+}
+int vl53l9_get_sync_mode(void *const dev, vl53l9_sync_mode_t *mode) {
+    (void)dev; *mode=VL53L9_SYNC_MANUAL; return 0;
+}
+int vl53l9_get_frame_period(void *const dev, uint32_t *period) {
+    (void)dev; *period=PERIOD; return 0;
+}
+int vl53l9_get_exposure(void *const dev, vl53l9_context_t context, uint16_t *exposure) {
+    (void)dev; assert(context == VL53L9_CONTEXT_SHORT); *exposure=10; return 0;
+}
+int vl53l9_get_context(void *const dev, vl53l9_context_t *context) {
+    (void)dev; *context=VL53L9_CONTEXT_SHORT; return 0;
+}
+int vl53l9_get_power_mode(void *const dev, vl53l9_power_mode_t *mode) {
+    (void)dev; *mode=VL53L9_POWER_ULTRA_LOW; return 0;
+}
+int vl53l9_read8(void *const dev, uint16_t address, uint8_t *value) {
+    (void)dev;
+    switch (address) {
+    case VL53L9_REGADDR_FRAME_READY: *value=ready; break;
+    case VL53L9_REGADDR_ERROR_STATUS: *value=errors; ++status_reads; break;
+    case VL53L9_REGADDR_SYSTEM_FSM: *value=3; break;
+    case VL53L9_REGADDR_COMMAND_ERROR: *value=command_error; break;
+    default: abort();
+    }
+    return 0;
+}
+int vl53l9_read32(void *const dev, uint16_t address, uint32_t *value) {
+    (void)dev; assert(address == VL53L9_REGADDR_FRAME_COUNTER);
+    *value = captures + (ready && triggered ? 1U : 0U); return 0;
+}
+#endif
+
+int vl53l9_trigger_frame(void *const dev) {
+    (void)dev;
+    ++calls;
+    if ((calls > 1 && (uint32_t)(now-trigger_done) < minimum_gap) ||
+        (calls > 1 && (uint32_t)(now-previous_ack) < minimum_post_ack)) {
+        errors |= 0x10;
+        return 0; /* Command clears, acquisition is ignored in the hypothesis model. */
+    }
+#ifdef HAVE_GATE
+    e3_sensor_command(false, E3_CMD_WRITE_BEGIN);
+#endif
+    active_at = now;
+    triggered = !no_frame;
+    edge_delivered = false;
+    ++accepted;
+#ifdef HAVE_GATE
+    e3_sensor_command(false, E3_CMD_WRITE_END);
+#endif
+    if (immediate_irq) update();
+    trigger_done = now;
+#ifdef HAVE_GATE
+    e3_sensor_command(false, E3_CMD_CLEARED);
+#endif
+    return 0;
+}
+
+static void stop_if_network_failed(void *dev) {
+    (void)dev;
+    if (fault) longjmp(terminal, 2);
+}
+
+static int acquire(void) {
+    int ret = 0;
+    int capture_index=0;
+    int in_raw_buffer[1]={0};
+    uint32_t captured_frame_counter=captures, last_processed_frame_counter=0;
+    void *p_dev=&ret;
+    int exit = setjmp(terminal);
+    if (exit) return -exit;
+    /* ACQUIRE */
+    return ret;
+}
+
+#ifdef HAVE_GATE
+static int acknowledge(void) {
+    ++captures;
+    e3_sensor_dma_done();
+    e3_sensor_command(true, E3_CMD_WRITE_BEGIN);
+    previous_ack = now;
+    release_pending = true;
+    e3_sensor_command(true, E3_CMD_WRITE_END);
+    e3_sensor_command(true, E3_CMD_CLEARED);
+    triggered = false;
+    return e3_sensor_acknowledged(NULL, 0);
+}
+#endif
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    const char *test = argv[1];
+    now = !strcmp(test,"wraparound") ? UINT32_MAX-30000U : 370000;
+    epoch = now;
+    ready_in=15000;
+    minimum_gap=PERIOD;
+    minimum_post_ack=1000;
+    if (!strcmp(test,"wait_already_signaled")) { ready_in=0; immediate_irq=true; }
+    if (!strcmp(test,"delayed_interrupt")) ready_in=950000;
+    if (!strcmp(test,"missed_interrupt")) model_miss=true;
+    if (!strcmp(test,"timeout_no_frame")) no_frame=true;
+#ifdef HAVE_GATE
+    assert(e3_sensor_configure(NULL, PERIOD, VL53L9_CONTEXT_SHORT, VL53L9_POWER_ULTRA_LOW, 10)==0);
+#endif
+    int result = acquire();
+    if (model_miss || no_frame) {
+        assert(result == -1 && calls == 1 && g_pd9_irq_diag.count == 0 && accepted == 1);
+        assert(g_stream_diag.wait_seen && g_stream_diag.wait_timeout_ms == 1000 && !g_pd9_frame.armed);
+        assert(services >= 100000 && ready == model_miss);
+        return 0;
+    }
+    assert(result == 0 && accepted == 1 && g_pd9_irq_diag.count == 1 && !g_pd9_frame.armed);
+    if (immediate_irq || ready_in == 950000) return 0;
+    /* User trace model: frame-ready after 15ms, then 11ms to the next attempt. */
+    now += 11000;
+#ifdef HAVE_GATE
+    if (!strcmp(test,"ack_not_released")) release_in=31000;
+    if (!strcmp(test,"ack_delayed_release")) release_in=3000;
+    if (!strcmp(test,"ready_stuck_high")) ready_stuck_high=true;
+    if (!strcmp(test,"ack_command_error")) command_error=1;
+    if (!strcmp(test,"post_ack_guard")) now += 15000;
+    if (!strcmp(test,"ack_bus_error")) {
+        assert(e3_sensor_acknowledged(NULL, -3) == -3);
+        assert(ready == 1 && pin == 0 && calls == 1);
+        assert(acquire() == -1 && calls == 1);
+        return 0;
+    }
+    int ack = acknowledge();
+    if (!strcmp(test,"ack_not_released")) {
+        assert(ack != 0 && calls == 1 && pin == 0 && ready == 1);
+        return 0;
+    }
+    if (!strcmp(test,"ack_command_error")) {
+        assert(ack != 0 && calls == 1);
+        return 0;
+    }
+    if (!strcmp(test,"ready_stuck_high")) {
+        assert(ack != 0 && calls == 1 && ready == 1 && pin == 1);
+        return 0;
+    }
+    assert(ack == 0 && pin == 1 && ready == 0);
+    e3_sensor_frame(captures);
+    if (!strcmp(test,"ack_delayed_release")) {
+        assert((uint32_t)(now-previous_ack)>=release_in && calls==1);
+        return 0;
+    }
+    if (!strcmp(test,"prior_blanking_fault")) {
+        errors=0x10;
+        assert(acquire() == -1 && calls == 1 && status_reads >= 2);
+        return 0;
+    }
+    if (!strcmp(test,"network_fault")) {
+        fail_during_service = true;
+        assert(acquire() == -2 && calls == 1);
+        return 0;
+    }
+    if (!strcmp(test,"stuck_cycle_counter")) {
+        stopped_cycles = now;
+        stuck_clock = true;
+        assert(acquire() == -1 && calls == 1);
+        assert((uint32_t)(now-stopped_cycles) >= 43000);
+        return 0;
+    }
+#else
+    ++captures;
+    previous_ack=now;
+    pin=1; ready=0; triggered=false;
+#endif
+    unsigned before=services;
+    assert(acquire() == 0); /* Red on baseline: ignored trigger followed by a GPIO wait timeout. */
+    assert(services > before && accepted == 2 && calls == 2 && errors == 0);
+    puts("PASS paced second trigger");
+    return 0;
+}

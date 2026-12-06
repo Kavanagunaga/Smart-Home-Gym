@@ -1,0 +1,426 @@
+/* Register/DMA ownership model. Actual pinned HAL RX/IRQ and adapter code inserted below. */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <limits.h>
+#include "lan8742.h"
+#include "eth_rx_diag.h"
+static int test_printf(const char *,...);
+#define printf test_printf
+/* VENDOR_CONSTANTS */
+#define __IO volatile
+#define RESET 0U
+#define READ_REG(r) (r)
+#define READ_BIT(r,b) ((r)&(b))
+#define WRITE_REG(r,v) ((r)=(v))
+#define SET_BIT(r,b) ((r)|=(b))
+#define CLEAR_BIT(r,b) ((r)&=~(b))
+#define MODIFY_REG(r,c,v) ((r)=((r)&~(c))|(v))
+#define __DMB() __asm__ volatile("" ::: "memory")
+#define __DSB() __DMB()
+#define __HAL_ETH_DMA_CH_CLEAR_IT(h,b,c) ((h)->Instance->DMA_CH[c].DMACSR&=~(b))
+#define __HAL_ETH_DMA_CH_DISABLE_IT(h,b,c) ((h)->Instance->DMA_CH[c].DMACIER&=~(b))
+#define __HAL_ETH_WAKEUP_EXTI_CLEAR_FLAG(x) ((void)(x))
+#define USE_HAL_ETH_REGISTER_CALLBACKS 0
+#define ETH_E1_PACKET_BYTES 1536
+#define ETH_E1_RX_SLOTS 12
+#define ETH_E1_TX_TIMEOUT_MS 20
+#define PBUF_RAW 0
+#define PBUF_REF 0
+enum {ERR_OK=0,ERR_IF=-1,ERR_BUF=-2,ERR_MEM=-3,HAL_OK=0,HAL_ERROR=1};
+typedef int err_t;
+typedef int HAL_StatusTypeDef;
+/* HAL_STATE_TYPE */
+typedef struct { volatile uint32_t DESC0,DESC1,DESC2,DESC3,BackupAddr0,BackupAddr1; } ETH_DMADescTypeDef;
+typedef struct {
+    uint32_t RxDesc[4],ItMode,RxDescIdx,RxDescCnt,RxDataLength,RxBuildDescIdx,RxBuildDescCnt,pRxLastRxDesc;
+    struct { uint32_t TimeStampHigh,TimeStampLow; } TimeStamp;
+    void *pRxStart,*pRxEnd;
+} ETH_RxDescListTypeDef;
+typedef struct {
+    volatile uint32_t DMACSR,DMACIER,DMACCARXDR,DMACRXDTPR,DMACRXCR;
+} DMAChannel;
+typedef struct {
+    DMAChannel DMA_CH[2];
+    volatile uint32_t MACISR,MACRXTXSR,MACPCSR,MACLCSR,MACMDIOAR,MACMDIODR;
+} ETH_TypeDef;
+typedef struct {
+    ETH_TypeDef *Instance;
+    volatile uint32_t ErrorCode,DMAErrorCode,MACErrorCode,RxOpCH,RxCH,TxCH,MACWakeUpEvent,MACLPIEvent;
+    volatile HAL_ETH_StateTypeDef gState;
+    ETH_RxDescListTypeDef RxDescList[2];
+    struct { ETH_DMADescTypeDef *RxDesc[2]; } Init;
+    struct {unsigned CurTxDesc;} TxDescList[2];
+} ETH_HandleTypeDef;
+static ETH_TypeDef device;
+#define ETH1 (&device)
+static struct {uint32_t IMR2;} exti;
+#define EXTI (&exti)
+struct pbuf {struct pbuf *next;void *payload;uint16_t len,tot_len,ref;};
+struct pbuf_custom {struct pbuf pbuf;void (*custom_free_function)(struct pbuf *);};
+struct netif {err_t (*input)(struct pbuf *,struct netif *);uint32_t ip;bool up;};
+typedef struct ETH_BufferTypeDef {void *buffer;unsigned len;struct ETH_BufferTypeDef *next;} ETH_BufferTypeDef;
+typedef struct {unsigned Attributes,CRCPadCtrl,Length,TxDMACh;ETH_BufferTypeDef *TxBuffer;void *pData;} ETH_TxPacketConfigTypeDef;
+bool ethernetif_e1_failed(void);
+void HAL_ETH_RxAllocateCallback(uint8_t **);
+void HAL_ETH_RxLinkCallback(void **,void **,uint8_t *,uint16_t);
+void HAL_ETH_RxCpltCallback(ETH_HandleTypeDef *);
+void HAL_ETH_TxCpltCallback(ETH_HandleTypeDef *);
+void HAL_ETH_ErrorCallback(ETH_HandleTypeDef *);
+static void ETH_UpdateDescriptor(ETH_HandleTypeDef *);
+static uint32_t tick;
+static void (*tick_hook)(void);
+uint32_t HAL_GetTick(void) {++tick;if(tick_hook)tick_hook();return tick;}
+static bool netif_is_link_up(struct netif *n) {return n->up;}
+#define netif_ip4_addr(n) (&(n)->ip)
+static void irq(void);
+static bool fault_on_allocate;
+static struct pbuf *pbuf_alloced_custom(int l,int length,int type,struct pbuf_custom *p,void *buf,size_t size) {
+    (void)l;(void)length;(void)type;(void)size;
+    p->pbuf=(struct pbuf){.payload=buf,.ref=1};
+    if(fault_on_allocate){fault_on_allocate=false;device.DMA_CH[0].DMACSR=0x4080;irq();}
+    return &p->pbuf;
+}
+static void pbuf_free(struct pbuf *p) {
+    while(p) {struct pbuf *next=p->next;assert(p->ref);if(--p->ref==0)((struct pbuf_custom *)p)->custom_free_function(p);p=next;}
+}
+static unsigned pbuf_copy_partial(struct pbuf *p,void *out,unsigned length,unsigned offset) {
+    unsigned copied=0;
+    while(p && copied<length) {if(offset>=p->len){offset-=p->len;p=p->next;continue;}
+        unsigned n=p->len-offset;if(n>length-copied)n=length-copied;
+        memcpy((uint8_t *)out+copied,(uint8_t *)p->payload+offset,n);copied+=n;offset=0;p=p->next;}
+    return copied;
+}
+static void HAL_ETH_PMTCallback(ETH_HandleTypeDef *h){(void)h;}
+static void HAL_ETH_EEECallback(ETH_HandleTypeDef *h){(void)h;}
+static void HAL_ETH_WakeUpCallback(ETH_HandleTypeDef *h){(void)h;}
+/* DRIVER_STORAGE */
+/* CALLBACKS */
+/* IRQ_CAPTURE */
+/* HAL_READ */
+/* HAL_UPDATE */
+/* HAL_IRQ */
+/* FAILED_QUERY */
+/* POLL */
+static bool tx_fault;
+static unsigned tx_submits;
+static void tx_progress(void) {
+    tick_hook=NULL;
+    tx_desc[0][0].DESC3=0;
+    if(tx_fault){device.DMA_CH[0].DMACSR=0x4080;irq();}
+}
+static HAL_StatusTypeDef HAL_ETH_Transmit_IT(ETH_HandleTypeDef *h,ETH_TxPacketConfigTypeDef *config) {
+    (void)h;assert(config->pData==tx_payload);++tx_submits;
+    tx_desc[0][0].DESC3=ETH_DMATXNDESCWBF_OWN;tick_hook=tx_progress;return HAL_OK;
+}
+static HAL_StatusTypeDef HAL_ETH_ReleaseTxPacket(ETH_HandleTypeDef *h) {
+    (void)h;assert(!(tx_desc[0][0].DESC3&ETH_DMATXNDESCWBF_OWN));
+    HAL_ETH_TxFreeCallback((uint32_t *)tx_payload);return HAL_OK;
+}
+/* LINKOUTPUT */
+/* TX_POLL */
+#ifndef HAVE_ASYNC_TX
+void ethernetif_e2_tx_poll(void) {}
+#endif
+
+static unsigned dma_index[2],delivered;
+static bool respect_tail;
+static bool mac_started, early_uart;
+static int test_printf(const char *format,...) {
+    if(mac_started && poll_calls==0)early_uart=true;
+    va_list args;va_start(args,format);int result=vfprintf(stdout,format,args);va_end(args);return result;
+}
+static struct pbuf *retained[12];
+static bool retain_packets;
+static bool input_generates_tx;
+static err_t input(struct pbuf *p,struct netif *n) {
+    (void)n;assert(p->tot_len==60);++delivered;
+    if (input_generates_tx) assert(e1_linkoutput(n,p)==ERR_MEM);
+    if(retain_packets)retained[delivered-1]=p;else pbuf_free(p);
+    return ERR_OK;
+}
+static struct netif interface={.input=input,.up=true};
+
+static void irq(void) {
+#ifdef HAVE_FIRST_CAPTURE
+    ethernetif_e2_irq_capture();
+#endif
+    HAL_ETH_IRQHandler(&g_e1_eth);
+}
+static void setup(void) {
+    g_e1_eth.Instance=ETH1;g_e1_eth.gState=HAL_ETH_STATE_STARTED;
+    for(unsigned ch=0;ch<2;++ch){
+        g_e1_eth.Init.RxDesc[ch]=rx_desc[ch];
+        for(unsigned i=0;i<4;++i){
+            assert((uintptr_t)&rx_desc[ch][i]<=UINT32_MAX);
+            g_e1_eth.RxDescList[ch].RxDesc[i]=(uint32_t)(uintptr_t)&rx_desc[ch][i];
+        }
+        g_e1_eth.RxDescList[ch].RxBuildDescCnt=4;
+        g_e1_eth.RxDescList[ch].ItMode=1;g_e1_eth.RxOpCH=ch;ETH_UpdateDescriptor(&g_e1_eth);
+        device.DMA_CH[ch].DMACIER=ETH_DMACxIER_AIE|ETH_DMACxIER_RBUE|ETH_DMACxIER_RIE;
+        device.DMA_CH[ch].DMACCARXDR=(uint32_t)(uintptr_t)&rx_desc[ch][0];
+    }
+    g_e1_eth.RxOpCH=0;
+}
+static void inject(unsigned ch,uint8_t marker) {
+    ETH_DMADescTypeDef *d=&rx_desc[ch][dma_index[ch]];
+    if((respect_tail && (uint32_t)(uintptr_t)d==device.DMA_CH[ch].DMACRXDTPR) ||
+       !(d->DESC3&ETH_DMARXNDESCWBF_OWN)){
+        device.DMA_CH[ch].DMACSR|=ETH_DMACxSR_RBU|ETH_DMACxSR_AIS;irq();return;
+    }
+    assert(d->BackupAddr0);uint8_t *bytes=(uint8_t *)(uintptr_t)d->BackupAddr0;
+    memset(bytes,0,60);bytes[0]=marker;d->DESC1=0;
+    d->DESC3=ETH_DMARXNDESCWBF_FD|ETH_DMARXNDESCWBF_LD|60;
+    dma_index[ch]=(dma_index[ch]+1)%4;
+    device.DMA_CH[ch].DMACCARXDR=(uint32_t)(uintptr_t)&rx_desc[ch][dma_index[ch]];
+    device.DMA_CH[ch].DMACSR|=ETH_DMACxSR_RI|ETH_DMACxSR_NIS;irq();
+}
+/* Startup seam: activation can receive traffic before service() returns. The
+ * caller's old HAL_Delay(1) is deliberately outside service(), as on target. */
+#define ETH_E1_LINK_INTERVAL_MS 250U
+static uint32_t last_link;
+static bool ethernetif_e1_link_poll(struct netif *n) {
+    if (!n->up) { n->up=true; inject(0,1); inject(0,2); inject(0,3); }
+    return true;
+}
+static void sys_check_timeouts(void) {}
+static void ethernetif_e1_diagnostics(void) {}
+static void eth_e1_security_dump(void) {}
+static void eth_e1_assert(const char *message) { (void)message; abort(); }
+static void eth_e2_console_poll(void) {}
+static bool eth_e2_console_failed(void) { return false; }
+/* APP_SERVICE */
+#ifdef HAVE_LINK_SCHEDULER
+#define ETH_MDIO_BUS_TIMEOUT 1000U
+typedef struct {uint32_t Speed,DuplexMode;} ETH_MACConfigTypeDef;
+static unsigned console_defer_calls;
+static void eth_e2_console_defer(void) {++console_defer_calls;}
+static HAL_StatusTypeDef HAL_ETH_GetMACConfig(ETH_HandleTypeDef *h,ETH_MACConfigTypeDef *c) {(void)h;(void)c;return HAL_OK;}
+static HAL_StatusTypeDef HAL_ETH_SetMACConfig(ETH_HandleTypeDef *h,ETH_MACConfigTypeDef *c) {(void)h;(void)c;return HAL_OK;}
+static HAL_StatusTypeDef HAL_ETH_Start_IT(ETH_HandleTypeDef *h) {
+    (void)h;mac_started=true;respect_tail=true;
+    inject(0,1);inject(0,2);inject(0,3);return HAL_OK;
+}
+static void netif_set_up(struct netif *n) {(void)n;}
+static void netif_set_down(struct netif *n) {(void)n;}
+static void netif_set_link_up(struct netif *n) {n->up=true;}
+static void netif_set_link_down(struct netif *n) {n->up=false;}
+/* PHY_SCHEDULER */
+static uint32_t phy_values[4];static unsigned phy_reads;
+static int32_t phy_reference_read(uint32_t addr,uint32_t reg,uint32_t *out) {
+    (void)addr;assert(reg==(phy_reads<2 ? LAN8742_BSR : phy_reads==2 ? LAN8742_BCR : LAN8742_PHYSCSR));
+    *out=phy_values[phy_reads++];return 0;
+}
+#endif
+int main(int argc,char **argv) {
+    assert(argc==2);setup();
+    if(!strcmp(argv[1],"startup_first_poll")) {
+        respect_tail=true;
+        interface.up=false;last_link=tick-ETH_E1_LINK_INTERVAL_MS;
+        service();
+        assert(poll_calls>0 && delivered==3 && !ethernetif_e1_failed());
+        /* Three completed buffers must have been replenished before the next
+         * foreground iteration, rather than left pending across a 1 ms sleep. */
+        for(unsigned i=0;i<4;++i)assert(rx_desc[0][i].DESC3&ETH_DMARXNDESCWBF_OWN);
+        return 0;
+    }
+#ifdef HAVE_LINK_SCHEDULER
+    if(!strcmp(argv[1],"mac_start_first_poll")) {
+        interface.up=false;link_read_step=4;device.MACMDIODR=LAN8742_PHYSCSR_AUTONEGO_DONE|LAN8742_PHYSCSR_100BTX_FD;
+        assert(actual_link_poll(&interface));
+        assert(mac_started && delivered==3 && poll_calls>0 && !early_uart && console_defer_calls==1);
+        assert(!ethernetif_e1_failed());return 0;
+    }
+    if(!strcmp(argv[1],"phy_nonblocking") || !strcmp(argv[1],"phy_timeout")) {
+        int32_t state=123;link_check_ms=tick-ETH_E1_LINK_INTERVAL_MS;
+        device.MACMDIOAR=0xD00U;phy.DevAddr=3;
+        assert(!link_read_poll(&state) && link_read_step==1 && state==123);
+        assert((device.MACMDIOAR&ETH_MACMDIOAR_CR)==(0xD00U&ETH_MACMDIOAR_CR));
+        assert((device.MACMDIOAR&ETH_MACMDIOAR_PA)==(3U<<21));
+        if(!strcmp(argv[1],"phy_timeout")) {
+            tick=mdio_started_ms+1001;assert(!link_read_poll(&state) && ethernetif_e1_failed());return 0;
+        }
+        for(unsigned i=0;i<8;++i) {
+            assert(!link_read_poll(&state) && !ethernetif_e1_failed());
+            inject(i%2,i+1);ethernetif_e1_poll(&interface);
+        }
+        assert(delivered==8 && state==123);return 0;
+    }
+    if(!strcmp(argv[1],"phy_matches_vendor")) {
+        phy.IO.ReadReg=phy_reference_read;
+        const uint32_t negotiated[4]={LAN8742_PHYSCSR_100BTX_FD,LAN8742_PHYSCSR_100BTX_HD,
+                                      LAN8742_PHYSCSR_10BT_FD,LAN8742_PHYSCSR_10BT_HD};
+        /* Latched-low first BSR, current BSR, forced/negotiated modes, negotiation
+         * incomplete. Compare decisions with the ACTUAL installed PHY driver. */
+        for(unsigned mode=0;mode<16;++mode) {
+            phy_values[0]=0;phy_values[1]=(mode==0 ? 0 : LAN8742_BSR_LINK_STATUS);
+            phy_values[2]=(mode<8 ? (mode&1 ? LAN8742_BCR_SPEED_SELECT : 0)|(mode&2 ? LAN8742_BCR_DUPLEX_MODE : 0) : LAN8742_BCR_AUTONEGO_EN);
+            phy_values[3]=((mode&1) ? LAN8742_PHYSCSR_AUTONEGO_DONE : 0)|negotiated[(mode&6)>>1];
+            phy_reads=0;int32_t expected=LAN8742_GetLinkState(&phy),actual=-100;
+            link_read_step=0;link_check_ms=tick-ETH_E1_LINK_INTERVAL_MS;
+            assert(!link_read_poll(&actual));
+            unsigned steps=0;
+            for(;steps<4;++steps) {
+                device.MACMDIODR=phy_values[steps];device.MACMDIOAR&=~ETH_MACMDIOAR_GB;
+                if(link_read_poll(&actual))break;
+            }
+            assert(steps<4 && actual==expected && !ethernetif_e1_failed());
+        }
+        return 0;
+    }
+    if(!strcmp(argv[1],"link_loss_containment")) {
+        link_read_step=2;device.MACMDIODR=0;assert(!actual_link_poll(&interface));
+        assert(ethernetif_e1_failed() && !interface.up);return 0;
+    }
+#endif
+    if(!strcmp(argv[1],"tail_boundary")) {
+        respect_tail=true;
+        for(unsigned i=0;i<4;++i)inject(0,i+1);
+        assert(ethernetif_e1_failed() && rx_irqs==3 && rx_packets==0 && poll_calls==0);
+#ifdef HAVE_FIRST_CAPTURE
+        assert(first_abnormal.own_mask[0]==8 && first_abnormal.own_mask[1]==15);
+        assert(first_abnormal.current[0]==first_abnormal.tail[0]);
+        assert(first_abnormal.slots_in_use==8 && rx_no_slot==0);
+#endif
+        return 0;
+    }
+    if(!strcmp(argv[1],"ring_wrap_both_channels")) {
+        respect_tail=true;
+        for(unsigned round=0;round<32;++round) {
+            for(unsigned ch=0;ch<2;++ch)for(unsigned i=0;i<2;++i)inject(ch,round+i+1);
+            ethernetif_e1_poll(&interface);
+            assert(!ethernetif_e1_failed() && delivered==4*(round+1));
+            for(unsigned ch=0;ch<2;++ch)for(unsigned i=0;i<4;++i)
+                assert(rx_desc[ch][i].DESC3&ETH_DMARXNDESCWBF_OWN);
+        }
+        assert(rx_no_slot==0);return 0;
+    }
+    if(!strcmp(argv[1],"rbu_containment")){
+        for(unsigned i=0;i<4;++i){device.DMA_CH[0].DMACSR=0x4080;irq();}
+        assert(error_irqs==4 && g_e1_eth.ErrorCode==0x10 && g_e1_eth.DMAErrorCode==0x4080);
+        assert(rx_no_slot==0);assert(ethernetif_e1_failed());return 0;
+    }
+    if(!strcmp(argv[1],"channel1_drain")){
+        for(unsigned i=0;i<4;++i)inject(1,i+1);
+        ethernetif_e1_poll(&interface);assert(delivered==4);
+        for(unsigned i=0;i<4;++i)assert(rx_desc[1][i].DESC3&ETH_DMARXNDESCWBF_OWN);
+        assert(rx_no_slot==0);return 0;
+    }
+    if(!strcmp(argv[1],"fatal_history")){
+        device.DMA_CH[0].DMACSR=ETH_DMACxSR_AIS|ETH_DMACxSR_FBE;irq();
+        device.DMA_CH[0].DMACSR=0;device.DMA_CH[1].DMACSR=0x4080;irq();
+        assert(g_e1_eth.DMAErrorCode==0x4080);assert(ethernetif_e1_failed());return 0;
+    }
+    if(!strcmp(argv[1],"pool_lifetime")){
+        retain_packets=true;
+        for(unsigned i=0;i<4;++i){inject(0,i+1);ethernetif_e1_poll(&interface);}
+        assert(delivered==4 && rx_no_slot==0);
+        for(unsigned i=0;i<4;++i){uint8_t *b=retained[i]->payload;assert(b[0]==i+1);
+            for(unsigned ch=0;ch<2;++ch)for(unsigned j=0;j<4;++j)assert(rx_desc[ch][j].BackupAddr0!=(uintptr_t)b);}
+        for(unsigned i=0;i<4;++i)pbuf_free(retained[i]);
+        assert(!ethernetif_e1_failed());return 0;
+    }
+    if(!strcmp(argv[1],"rbu_without_pool_exhaustion")){
+        for(unsigned i=0;i<5;++i)inject(0,i+1);
+        assert(g_e1_eth.DMAErrorCode==0x4080 && rx_no_slot==0);
+        unsigned free_slots=0;for(unsigned i=0;i<12;++i)free_slots+=!rx_slots[i].in_use;
+        assert(free_slots==4);return 0;
+    }
+    if(!strcmp(argv[1],"no_packet_is_not_error")){
+        ethernetif_e1_poll(&interface);assert(!ethernetif_e1_failed() && delivered==0 && error_irqs==0);return 0;
+    }
+    if(!strcmp(argv[1],"both_rings")){
+        for(unsigned ch=0;ch<2;++ch)for(unsigned i=0;i<4;++i)inject(ch,10*ch+i+1);
+        ethernetif_e1_poll(&interface);assert(delivered==8 && !ethernetif_e1_failed());
+        for(unsigned ch=0;ch<2;++ch)for(unsigned i=0;i<4;++i)assert(rx_desc[ch][i].DESC3&ETH_DMARXNDESCWBF_OWN);
+        return 0;
+    }
+    if(!strcmp(argv[1],"pool_rebuild_after_release")){
+        retain_packets=true;
+        for(unsigned i=0;i<5;++i){inject(0,i+1);ethernetif_e1_poll(&interface);}
+        assert(delivered==5 && rx_no_slot>0 && g_e1_eth.RxDescList[0].RxBuildDescCnt==1);
+        assert(!(rx_desc[0][0].DESC3&ETH_DMARXNDESCWBF_OWN));
+        for(unsigned i=0;i<5;++i)pbuf_free(retained[i]);
+        ethernetif_e1_poll(&interface);
+        assert(g_e1_eth.RxDescList[0].RxBuildDescCnt==0 && rx_desc[0][0].DESC3&ETH_DMARXNDESCWBF_OWN);
+        assert(!ethernetif_e1_failed());return 0;
+    }
+    if(!strcmp(argv[1],"error_during_replenish")){
+        inject(0,1);fault_on_allocate=true;ethernetif_e1_poll(&interface);
+        assert(ethernetif_e1_failed() && delivered==0);return 0;
+    }
+    if(!strcmp(argv[1],"tx_success") || !strcmp(argv[1],"tx_rbu_on_completion")){
+        uint8_t bytes[]={1,2,3,4,5,6};struct pbuf p={.payload=bytes,.len=6,.tot_len=6,.ref=1};
+        tx_fault=!strcmp(argv[1],"tx_rbu_on_completion");
+        int result=e1_linkoutput(&interface,&p);
+#ifdef HAVE_ASYNC_TX
+        assert(result==ERR_OK && tx_busy && tx_packets==0);
+        ethernetif_e2_tx_poll();ethernetif_e2_tx_poll();
+        result=ethernetif_e1_failed() ? ERR_IF : ERR_OK;
+#endif
+        if(!tx_fault){assert(result==ERR_OK && !tx_busy && tx_packets==1);return 0;}
+        assert(result==ERR_IF && error_irqs==1 && tx_quarantined);
+        assert(memcmp(tx_payload,bytes,6)==0 && tx_submits==1);
+        bytes[0]=9;assert(e1_linkoutput(&interface,&p)==ERR_IF && tx_submits==1 && tx_payload[0]==1);
+        return 0;
+    }
+#ifdef HAVE_ASYNC_TX
+    if(!strcmp(argv[1],"tx_backpressure") || !strcmp(argv[1],"tx_timeout") || !strcmp(argv[1],"rx_during_tx") || !strcmp(argv[1],"input_tx_backpressure")) {
+        uint8_t bytes[]={1,2,3,4,5,6};struct pbuf p={.payload=bytes,.len=6,.tot_len=6,.ref=1};
+        assert(e1_linkoutput(&interface,&p)==ERR_OK);tick_hook=NULL;
+        if(!strcmp(argv[1],"input_tx_backpressure")) {
+            input_generates_tx=true;inject(0,1);ethernetif_e1_poll(&interface);
+            assert(delivered==1 && tx_busy && tx_submits==1 && tx_payload[0]==1);
+            assert(tx_backpressure==1 && !ethernetif_e1_failed());return 0;
+        }
+        if(!strcmp(argv[1],"tx_backpressure")) {
+            bytes[0]=9;
+            assert(e1_linkoutput(&interface,&p)==ERR_MEM && tx_payload[0]==1 && tx_submits==1);
+            assert(!ethernetif_e1_failed() && tx_backpressure==1);return 0;
+        }
+        if(!strcmp(argv[1],"rx_during_tx")) {
+            respect_tail=true;
+            for(unsigned i=0;i<6;++i) {
+                inject(i%2,i+1);ethernetif_e1_poll(&interface);
+                assert(tx_busy && !ethernetif_e1_failed() && delivered==i+1);
+            }
+            tx_progress();ethernetif_e2_tx_poll();
+            assert(!tx_busy && tx_packets==1 && !ethernetif_e1_failed());return 0;
+        }
+        tick=tx_started_ms+ETH_E1_TX_TIMEOUT_MS;
+        ethernetif_e2_tx_poll();
+        assert(tx_quarantined && tx_busy && ethernetif_e1_failed());
+        bytes[0]=9;
+        assert(e1_linkoutput(&interface,&p)==ERR_IF && tx_submits==1 && tx_payload[0]==1);return 0;
+    }
+#endif
+#ifdef HAVE_FIRST_CAPTURE
+    if(!strcmp(argv[1],"late_irq_flag_fallback")){
+        ethernetif_e2_irq_capture();assert(!first_abnormal.valid);
+        device.DMA_CH[0].DMACSR=0x4080;HAL_ETH_IRQHandler(&g_e1_eth);
+        assert(first_abnormal.valid && first_callback.dma==0x4080);
+        return 0;
+    }
+    if(!strcmp(argv[1],"mac_callback_history")){
+        device.MACISR=ETH_MACIER_RXSTSIE;device.MACRXTXSR=0x1234;irq();
+        assert(g_e1_eth.MACErrorCode==0 && first_callback.mac==0x1234 && ethernetif_e1_failed());return 0;
+    }
+#endif
+#ifdef HAVE_FIRST_CAPTURE
+    if(!strcmp(argv[1],"first_irq_immutable")){
+        for(unsigned i=0;i<5;++i)inject(0,i+1);
+        assert(first_abnormal.valid && first_abnormal.csr[0]&ETH_DMACxSR_RBU);
+        assert(first_abnormal.own_mask[0]==0 && first_abnormal.slots_in_use==8);
+        assert((device.DMA_CH[0].DMACSR&0x4080)==0); /* HAL has acknowledged flags. */
+        uint32_t first_tick=first_abnormal.tick_ms;
+        device.DMA_CH[1].DMACSR=ETH_DMACxSR_AIS|ETH_DMACxSR_FBE;irq();
+        assert(first_abnormal.tick_ms==first_tick && !(first_abnormal.csr[1]&ETH_DMACxSR_FBE));return 0;
+    }
+#endif
+    abort();
+}

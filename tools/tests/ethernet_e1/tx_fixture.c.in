@@ -1,0 +1,97 @@
+/* Host fake HAL boundary; production TX code is inserted by the test runner. */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef int err_t;
+enum { ERR_OK=0, ERR_IF=-1, ERR_BUF=-2, HAL_OK=0, HAL_ERROR=1 };
+typedef int HAL_StatusTypeDef;
+struct netif { int unused; };
+struct pbuf { uint16_t tot_len; const void *payload; };
+typedef struct { uint32_t DESC3; } ETH_DMADescTypeDef;
+typedef struct ETH_BufferTypeDef { void *buffer; unsigned len; struct ETH_BufferTypeDef *next; } ETH_BufferTypeDef;
+typedef struct { unsigned Attributes, CRCPadCtrl, Length, TxDMACh; ETH_BufferTypeDef *TxBuffer; void *pData; } ETH_TxPacketConfigTypeDef;
+static struct { struct { unsigned CurTxDesc; } TxDescList[2]; uint32_t DMAErrorCode, ErrorCode; } g_e1_eth;
+#define ETH_TX_PACKETS_FEATURES_CRCPAD 1
+#define ETH_CRC_PAD_INSERT 1
+#define ETH_DMA_CH0_IDX 0
+#define ETH_DMATXNDESCWBF_OWN 0x80000000U
+#define ETH_DMATXNDESCWBF_ES 0x8000U
+#define ETH_DMACxSR_FBE 0x1000U
+#define ETH_E1_TX_TIMEOUT_MS 20U
+#define __DSB() ((void)0)
+static ETH_DMADescTypeDef tx_desc[2][4];
+static uint8_t tx_payload[1536];
+static bool failed, tx_busy, tx_quarantined;
+static unsigned tx_packets, calls, ticks;
+static uint32_t clock_tick;
+enum { SUCCESS, PARTIAL_ERROR, TIMEOUT, MAC_ERROR, MISSING_RELEASE, FATAL_DURING_TX };
+static unsigned mode;
+static uint16_t pbuf_copy_partial(struct pbuf *p, void *out, uint16_t length, unsigned offset) {
+    memcpy(out, (const uint8_t *)p->payload + offset, length);
+    return length;
+}
+static uint32_t HAL_GetTick(void) {
+    ++ticks;
+    ++clock_tick;
+    if (mode != TIMEOUT && ticks >= 2U) {
+        tx_desc[0][0].DESC3 = mode == MAC_ERROR ? ETH_DMATXNDESCWBF_ES : 0;
+        if (mode == FATAL_DURING_TX) g_e1_eth.DMAErrorCode = ETH_DMACxSR_FBE;
+    }
+    return clock_tick;
+}
+static HAL_StatusTypeDef HAL_ETH_Transmit_IT(void *handle, ETH_TxPacketConfigTypeDef *config) {
+    (void)handle;
+    ++calls;
+    assert(config->TxBuffer->buffer == tx_payload && config->pData == tx_payload);
+    assert(config->Length == 18 && config->TxBuffer->next == NULL);
+    tx_desc[0][0].DESC3 = ETH_DMATXNDESCWBF_OWN;
+    return mode == PARTIAL_ERROR ? HAL_ERROR : HAL_OK;
+}
+/* FREE_CALLBACK */
+static HAL_StatusTypeDef HAL_ETH_ReleaseTxPacket(void *handle) {
+    (void)handle;
+    assert((tx_desc[0][0].DESC3 & ETH_DMATXNDESCWBF_OWN) == 0);
+    if (mode != MISSING_RELEASE) HAL_ETH_TxFreeCallback((uint32_t *)tx_payload);
+    return HAL_OK;
+}
+/* FAILED_QUERY */
+/* LINKOUTPUT */
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    char data[18] = "VL53L9_ETH_TEST_V1";
+    struct pbuf packet = { .tot_len=18, .payload=data };
+    struct netif netif = {0};
+    if (!strcmp(argv[1], "oversized")) {
+        packet.tot_len = 1537;
+        assert(e1_linkoutput(&netif, &packet) == ERR_BUF && calls == 0);
+        return 0;
+    }
+    if (!strcmp(argv[1], "fatal_pending")) {
+        g_e1_eth.DMAErrorCode = ETH_DMACxSR_FBE;
+        assert(e1_linkoutput(&netif, &packet) == ERR_IF);
+        assert(calls == 0); /* Do not submit new work to a faulted DMA. */
+        return 0;
+    }
+    if (!strcmp(argv[1], "submit_partial")) mode = PARTIAL_ERROR;
+    if (!strcmp(argv[1], "timeout_wrap")) { mode = TIMEOUT; clock_tick = UINT32_MAX - 5U; }
+    if (!strcmp(argv[1], "mac_error")) mode = MAC_ERROR;
+    if (!strcmp(argv[1], "missing_release")) mode = MISSING_RELEASE;
+    if (!strcmp(argv[1], "fatal_during_tx")) mode = FATAL_DURING_TX;
+    int result = e1_linkoutput(&netif, &packet);
+    if (mode == SUCCESS) {
+        assert(result == ERR_OK && calls == 1 && tx_packets == 1 && !tx_busy && !tx_quarantined);
+        assert(!memcmp(tx_payload, data, 18));
+    } else {
+        assert(result == ERR_IF && calls == 1 && tx_quarantined && tx_packets == 0);
+        uint8_t retained[sizeof tx_payload];
+        memcpy(retained, tx_payload, sizeof retained);
+        memset(data, 'X', sizeof data);
+        tx_desc[0][0].DESC3 = 0; /* Even late hardware completion does not release quarantine. */
+        assert(e1_linkoutput(&netif, &packet) == ERR_IF && calls == 1);
+        assert(!memcmp(retained, tx_payload, sizeof retained));
+        assert(ticks < 30);
+    }
+    return 0;
+}
