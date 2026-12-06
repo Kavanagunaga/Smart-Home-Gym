@@ -1,0 +1,932 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Dual Depth Capture</title>
+<style>
+  :root {
+    --background: #101719;
+    --surface: #182225;
+    --well: #111a1c;
+    --line: #344347;
+    --text: #edf4ef;
+    --muted: #a3b6b7;
+    --mint: #b5e8b3;
+    --amber: #f3ce88;
+    --red: #ffaca1;
+    --mono: ui-monospace, "IBM Plex Mono", "Courier New", monospace;
+    font-family: system-ui, sans-serif;
+    color: var(--text);
+    background: var(--background);
+    scrollbar-color: #677c80 var(--background);
+    scrollbar-gutter: stable;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0; }
+  main { width: min(1420px, 100%); margin: 0 auto; padding: 32px clamp(14px, 3vw, 44px) 48px; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: clamp(1.65rem, 3vw, 2.7rem); line-height: 1.03; letter-spacing: -.05em; }
+  h2, h3 { font-size: 1rem; font-weight: 680; }
+  button, input, select, textarea { font: inherit; }
+  :focus-visible { outline: 2px solid var(--mint); outline-offset: 3px; }
+  [hidden] { display: none !important; }
+  .page-header { display: flex; align-items: end; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding-bottom: 21px; border-bottom: 1px solid var(--line); }
+  .subtitle { margin-top: 8px; color: var(--muted); font-size: .86rem; }
+  .source, .signal { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font: .75rem var(--mono); }
+  .source { padding: 8px 11px; border: 1px solid var(--line); border-radius: 4px; }
+  .signal::before, .source::before, .take-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+  [data-tone="ready"] { color: var(--mint); }
+  [data-tone="warn"] { color: var(--amber); }
+  [data-tone="error"] { color: var(--red); }
+  .workbench { display: grid; grid-template-columns: minmax(0, 1fr) minmax(290px, 340px); gap: 18px; margin-top: 23px; align-items: start; }
+  .viewer { min-width: 0; }
+  .viewer-head, .session-head, .sensor-head, .take-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .viewer-head, .session-head { margin-bottom: 12px; }
+  .dimension { color: var(--muted); font: .75rem var(--mono); white-space: nowrap; }
+  .display-controls { display: flex; align-items: end; gap: 10px 15px; flex-wrap: wrap; padding: 12px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px 7px 0 0; }
+  .display-controls label { font-size: .74rem; color: var(--muted); }
+  label > input:not([type="checkbox"]), label > select, label > textarea { margin-top: 5px; }
+  input:not([type="checkbox"]), textarea, select {
+    display: block; background: var(--well); color: var(--text); border: 1px solid var(--line);
+    border-radius: 4px; min-height: 36px; padding: 7px 8px; width: 100%;
+  }
+  input[type="number"] { width: 76px; font-family: var(--mono); }
+  input[type="checkbox"] { accent-color: var(--mint); width: 16px; height: 16px; margin: 0; }
+  .toggle { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; }
+  .palette { min-width: 94px; }
+  .density { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--line); border: 1px solid var(--line); border-top: 0; }
+  .sensor { background: var(--well); min-width: 0; }
+  .sensor-head { padding: 11px 12px; flex-wrap: wrap; }
+  .sensor-head h3 { font-size: .9rem; }
+  .sensor-head small { color: var(--muted); margin-left: 5px; font: .68rem var(--mono); }
+  .scope { position: relative; aspect-ratio: 54 / 42; background: #0a1113; border-block: 1px solid var(--line); }
+  canvas { width: 100%; height: 100%; object-fit: contain; image-rendering: pixelated; display: block; }
+  .scope-message { position: absolute; left: 8px; bottom: 8px; padding: 5px 7px; background: #101719eb; border: 1px solid var(--line); border-radius: 3px; color: var(--muted); font: .7rem var(--mono); }
+  .sensor-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px 5px; margin: 0; padding: 11px 12px 12px; }
+  .sensor-stats div { min-width: 0; }
+  .sensor-stats dt { color: var(--muted); font-size: .66rem; white-space: nowrap; }
+  .sensor-stats dd { margin: 3px 0 0; font: .82rem var(--mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .legend { display: grid; grid-template-columns: max-content 1fr max-content; align-items: center; gap: 9px; padding: 9px 12px; border: 1px solid var(--line); border-top: 0; background: var(--surface); border-radius: 0 0 7px 7px; color: var(--muted); font: .68rem var(--mono); }
+  #legend-colors { height: 7px; border-radius: 2px; }
+  #range-error { grid-column: 1 / -1; font: .75rem system-ui, sans-serif; color: var(--red); }
+  .stitch-preview { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--well); }
+  .stitch-preview .viewer-head { margin-bottom: 9px; flex-wrap: wrap; gap: 4px 8px; }
+  .stitch-scope { position: relative; width: min(100%, 162px); aspect-ratio: 39 / 80; margin: 0 auto; background: #0a1113; }
+  .seam { position: absolute; top: 50%; inset-inline: 0; border-top: 1px dashed #edf4ef80; pointer-events: none; }
+  #stitch-message { margin-top: 7px; text-align: center; color: var(--muted); font: .75rem var(--mono); }
+  .source-error { color: var(--amber); font-size: .8rem; margin-top: 8px; }
+  .predictions { display: grid; gap: 12px; margin-top: 18px; }
+  .prediction-panel { min-width: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); }
+  .prediction-panel .viewer-head { margin-bottom: 7px; flex-wrap: wrap; }
+  #prediction-main { color: var(--muted); font-size: .86rem; }
+  #prediction-main[data-ready="true"] { color: var(--mint); font-weight: 680; }
+  #prediction-detail { margin-top: 5px; color: var(--muted); font: .74rem/1.5 var(--mono); }
+  .npu-panel { padding: 14px 16px; }
+  .npu-result { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; }
+  .npu-label { margin: 5px 0 10px; color: var(--muted); font-size: 1.25rem; font-weight: 720; line-height: 1.08; overflow-wrap: anywhere; }
+  .npu-label[data-predicted="true"] { font-size: clamp(1.9rem, 4vw, 3.25rem); letter-spacing: -.04em; }
+  .npu-label[data-live="true"] { color: var(--text); }
+  .npu-reps { display: grid; gap: 2px; margin: 0 0 10px; padding-left: 12px; border-left: 1px solid var(--line); text-align: right; }
+  .npu-reps dt { color: var(--muted); font: .74rem var(--mono); }
+  .npu-reps dd { margin: 0; color: var(--mint); font: 700 clamp(1.65rem, 4vw, 3rem)/1 var(--mono); }
+  .npu-panel[data-connected="false"] .npu-reps dd { color: var(--muted); }
+  .npu-confidence { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--muted); font: .78rem var(--mono); }
+  .npu-confidence strong { color: var(--text); }
+  .npu-confidence progress {
+    flex: 1 0 100px; width: 100%; height: 8px; appearance: none; border: 0; border-radius: 4px;
+    overflow: hidden; color: var(--mint); background: var(--well); accent-color: var(--mint);
+  }
+  .npu-confidence progress::-webkit-progress-bar { background: var(--well); }
+  .npu-confidence progress::-webkit-progress-value { background: var(--mint); }
+  .npu-confidence progress::-moz-progress-bar { background: var(--mint); }
+  .npu-panel[data-connected="false"] progress { opacity: .55; }
+  .npu-stats { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 11px 0 0; }
+  .npu-stats dt { color: var(--muted); font-size: .7rem; }
+  .npu-stats dd { margin: 3px 0 0; font: .8rem var(--mono); }
+  .npu-history { margin-top: 11px; padding-top: 9px; border-top: 1px solid var(--line); color: var(--muted); font-size: .74rem; }
+  .npu-history ol { display: flex; flex-wrap: wrap; gap: 5px 14px; margin: 4px 0 0; padding: 0; list-style: none; }
+  .npu-history li { overflow-wrap: anywhere; }
+  .npu-history li:first-child { color: var(--text); }
+  .capture { background: var(--surface); border: 1px solid var(--line); border-radius: 7px; padding: 15px; }
+  .take-state { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font: .72rem var(--mono); text-transform: uppercase; }
+  .take-state[data-phase="recording"], .take-state[data-phase="save_error"] { color: var(--red); }
+  .take-state[data-phase="countdown"], .take-state[data-phase="saving"] { color: var(--amber); }
+  .take-counter { border-bottom: 1px solid var(--line); padding: 14px 0 11px; margin-bottom: 12px; }
+  .timer { font: clamp(2rem, 3.8vw, 3rem) var(--mono); line-height: 1; letter-spacing: -.07em; font-variant-numeric: tabular-nums; }
+  .counts { display: flex; gap: 14px; color: var(--muted); margin-top: 8px; font: .75rem var(--mono); }
+  .counts b { color: var(--text); font-weight: 600; }
+  fieldset { border: 0; margin: 0; padding: 0; min-width: 0; display: grid; gap: 9px; }
+  fieldset label { font-size: .8rem; }
+  fieldset textarea { resize: vertical; min-height: 50px; max-height: 150px; }
+  .optional { color: var(--muted); }
+  .record-actions { display: grid; gap: 7px; margin-top: 12px; }
+  button { border: 1px solid var(--line); background: var(--surface); color: var(--text); padding: 7px 11px; border-radius: 4px; min-height: 34px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:disabled { opacity: .52; cursor: default; }
+  .record-actions button { min-height: 41px; font-weight: 700; }
+  .primary { background: var(--mint); color: #14241b; border-color: var(--mint); }
+  .danger { color: var(--red); border-color: #835b58; }
+  .helper, #form-message { font-size: .74rem; margin-top: 9px; color: var(--muted); }
+  #form-message { min-height: 2em; }
+  #form-message[data-tone="error"], #list-error, #delete-error { color: var(--red); }
+  #form-message[data-tone="ready"] { color: var(--mint); }
+  .qa-result { margin-top: 10px; padding: 10px 0 0; border-top: 1px solid var(--line); }
+  .qa-badge { display: inline-block; border: 1px solid currentColor; border-radius: 4px; padding: 2px 6px; font: .72rem var(--mono); }
+  .qa-metrics { display: grid; grid-template-columns: 1fr auto; gap: 5px 10px; margin: 8px 0 0; font-size: .73rem; }
+  .qa-metrics dt { color: var(--muted); }
+  .qa-metrics dd { margin: 0; text-align: right; font: .72rem var(--mono); }
+  #qa-warnings { margin-top: 8px; color: var(--amber); font-size: .73rem; }
+  kbd { font: .68rem var(--mono); padding: 1px 4px; border: 1px solid var(--line); border-radius: 3px; }
+  .sessions { margin-top: 24px; }
+  .session-body { border: 1px solid var(--line); border-radius: 7px; overflow: auto; max-height: 320px; background: var(--surface); }
+  table { width: 100%; border-collapse: collapse; text-align: left; font-size: .8rem; }
+  th, td { padding: 9px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { font-weight: 600; color: var(--muted); background: var(--well); }
+  tr:last-child td { border-bottom: 0; }
+  .numeric { font-family: var(--mono); }
+  .note { display: block; max-width: 200px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); font-size: .7rem; margin-top: 3px; }
+  .empty, #list-error { padding: 12px; font-size: .83rem; }
+  .empty { color: var(--muted); }
+  dialog { background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: 7px; width: min(420px, calc(100% - 28px)); padding: 19px; }
+  dialog::backdrop { background: #04080bba; }
+  dialog p { margin-top: 10px; color: var(--muted); overflow-wrap: anywhere; }
+  .dialog-actions { display: flex; justify-content: end; gap: 8px; margin-top: 17px; }
+  @media (min-width: 750px) {
+    .predictions:has(#prediction-panel:not([hidden])) { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+    .depth-layout:has(.stitch-preview:not([hidden])) { display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, 22%); }
+    .stitch-preview { margin-top: 0; border-top: 0; border-left: 0; border-radius: 0 0 7px 0; }
+    .depth-layout:has(.stitch-preview:not([hidden])) .legend { border-bottom-right-radius: 0; }
+  }
+  @media (max-width: 940px) { .workbench { grid-template-columns: 1fr; } .record-actions { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 540px) { .density { grid-template-columns: 1fr; } .sensor-stats { grid-template-columns: repeat(5, 1fr); } }
+</style>
+</head>
+<body>
+<main>
+  <header class="page-header">
+    <div>
+      <h1>Dual Depth Capture</h1>
+      <p class="subtitle">VL53L9CX · CN2 + Arduino</p>
+    </div>
+    <span class="source" id="source" role="status">Connecting to server</span>
+  </header>
+
+  <div class="predictions">
+    <section class="prediction-panel npu-panel" id="onboard-panel" aria-labelledby="onboard-title" data-connected="false">
+      <div class="viewer-head">
+        <h2 id="onboard-title">On-Board STM32N6 NPU</h2>
+        <span class="signal" id="onboard-state" role="status">Waiting for UART</span>
+      </div>
+      <div class="npu-result">
+        <p class="npu-label" id="onboard-label" role="status">Waiting for prediction</p>
+        <dl class="npu-reps"><dt id="onboard-reps-label">Reps</dt><dd id="onboard-reps" role="status" aria-labelledby="onboard-reps-label">—</dd></dl>
+      </div>
+      <div class="npu-confidence">
+        <span id="onboard-confidence-label">Confidence <strong id="onboard-confidence">—</strong></span>
+        <progress id="onboard-progress" max="1" value="0" aria-labelledby="onboard-confidence-label"></progress>
+      </div>
+      <dl class="npu-stats">
+        <div><dt>Inference</dt><dd id="onboard-infer">—</dd></div>
+        <div><dt>Window</dt><dd id="onboard-window">—</dd></div>
+        <div><dt>Dropped / queue</dt><dd id="onboard-drops">—</dd></div>
+        <div><dt>Peak heap / capacity</dt><dd id="onboard-heap">—</dd></div>
+      </dl>
+      <div class="npu-history" id="onboard-history" hidden>
+        <p>Recent transitions</p>
+        <ol id="onboard-transitions"></ol>
+      </div>
+    </section>
+    <section class="prediction-panel" id="prediction-panel" aria-labelledby="prediction-title" hidden>
+      <div class="viewer-head">
+        <h2 id="prediction-title">PC ONNX prediction</h2>
+        <span class="dimension" id="prediction-provider"></span>
+      </div>
+      <p id="prediction-main" role="status"></p>
+      <p id="prediction-detail"></p>
+    </section>
+  </div>
+
+  <div class="workbench">
+    <section class="viewer" aria-labelledby="viewer-title">
+      <div class="viewer-head"><h2 id="viewer-title">Live depth</h2><span class="dimension">54 × 42 px per sensor</span></div>
+      <div class="display-controls" aria-label="Display settings">
+        <label class="palette">Colormap<select id="palette"><option value="viridis">Viridis</option><option value="inferno">Inferno</option></select></label>
+        <label>Min mm<input id="range-min" type="number" min="0" max="11999" step="1" value="300" aria-describedby="range-error"></label>
+        <label>Max mm<input id="range-max" type="number" min="1" max="12000" step="1" value="3000" aria-describedby="range-error"></label>
+        <label class="toggle"><input id="highlight" type="checkbox" checked> Highlight invalid</label>
+        <label class="toggle"><input id="portrait" type="checkbox"> Portrait 90°</label>
+        <label class="toggle"><input id="stitch" type="checkbox" aria-controls="stitch-preview"> Stitched Seam Preview</label>
+        <label>Overlap (k)<input id="stitch-overlap" type="number" min="0" max="40" step="1" required></label>
+        <label>Shift B X (dx)<input id="stitch-shift" type="number" min="-10" max="10" step="1" required></label>
+        <label>Overlap blend<select id="stitch-blend-mode">
+          <option value="seam_cut">Hard seam</option>
+          <option value="depth_gated_blend">Depth-gated blend</option>
+        </select></label>
+      </div>
+      <div class="depth-layout">
+        <div>
+          <div class="density" id="sensors"></div>
+          <div class="legend">
+            <span id="legend-min">300 mm</span><span id="legend-colors" aria-hidden="true"></span><span id="legend-max">3000 mm</span>
+            <p id="range-error" role="status" hidden>Enter a range with 0 ≤ min &lt; max ≤ 12000 mm.</p>
+          </div>
+        </div>
+        <section class="stitch-preview" id="stitch-preview" aria-labelledby="stitch-title" hidden>
+          <div class="viewer-head"><h3 id="stitch-title">Stitched seam</h3><span class="dimension" id="stitch-dimension">39 × 80 px</span></div>
+          <div class="stitch-scope" id="stitch-scope">
+            <canvas id="stitch-canvas" width="39" height="80" role="img"
+                    aria-label="Portrait depth with Sensor A above Sensor B"></canvas>
+            <span class="seam" id="stitch-seam" aria-hidden="true" hidden></span>
+          </div>
+          <p id="stitch-message" role="status">Waiting for both sensors</p>
+        </section>
+      </div>
+      <p id="source-error" class="source-error" role="status" hidden></p>
+    </section>
+
+    <section class="capture" aria-labelledby="capture-title">
+      <div class="take-head"><h2 id="capture-title">Record a take</h2><span class="take-state" id="phase" role="status">Ready</span></div>
+      <div class="take-counter">
+        <p class="timer" id="timer" aria-label="Recording duration">00:00.0</p>
+        <div class="counts"><span>B <b id="captured-b">0</b></span><span>A <b id="captured-a">0</b></span><span>captured</span></div>
+      </div>
+      <form id="labels" novalidate>
+        <fieldset id="label-fields">
+          <label>Person<input id="person" value="person_1" maxlength="64" required aria-describedby="form-message"></label>
+          <label>Exercise type
+            <select id="exercise">
+              <!-- exercise groups -->
+              <option value="custom">Custom...</option>
+            </select>
+          </label>
+          <label id="custom-label" hidden>Custom exercise<input id="custom-exercise" maxlength="64" aria-describedby="form-message"></label>
+          <label>Notes <span class="optional">(optional)</span><textarea id="notes" rows="2" maxlength="1000"></textarea></label>
+          <label>Countdown (s)<select id="countdown"><option>0</option><option>3</option><option>5</option></select></label>
+        </fieldset>
+        <div class="record-actions">
+          <button class="primary" id="start" type="submit" disabled>Start Recording</button>
+          <button class="danger" id="stop" type="button" disabled>Stop Recording</button>
+        </div>
+      </form>
+      <p class="helper"><kbd>Space</kbd> starts or stops recording.</p>
+      <p id="form-message" role="status"></p>
+      <section class="qa-result" id="qa-result" aria-labelledby="qa-title" aria-live="polite" hidden>
+        <div class="take-head"><h3 id="qa-title">Take QA</h3><span class="qa-badge" id="qa-status"></span></div>
+        <dl class="qa-metrics">
+          <dt>Paired frames (≤ 50 ms)</dt><dd id="qa-pairs"></dd>
+          <dt>Skew, median / max</dt><dd id="qa-skew"></dd>
+          <dt>Sensor B / A effective FPS</dt><dd id="qa-fps"></dd>
+          <dt>Sensor B / A valid pixels</dt><dd id="qa-valid"></dd>
+        </dl>
+        <p id="qa-warnings" hidden></p>
+      </section>
+    </section>
+  </div>
+
+  <section class="sessions" aria-labelledby="session-title">
+    <div class="session-head"><h2 id="session-title">Recent sessions</h2><span class="dimension" id="session-count"></span></div>
+    <div class="session-body">
+      <p class="empty" id="empty-sessions">Loading saved takes…</p>
+      <p id="list-error" role="status" hidden></p>
+      <table id="session-table" hidden>
+        <thead><tr><th scope="col">Started</th><th scope="col">Person</th><th scope="col">Category</th><th scope="col">Exercise</th><th scope="col">Duration</th><th scope="col">Frames B / A</th><th scope="col">Source</th><th scope="col">QA</th><th scope="col">Action</th></tr></thead>
+        <tbody id="session-rows"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description">
+  <h2 id="delete-title">Delete this take?</h2>
+  <p id="delete-description"></p>
+  <p id="delete-error" role="status" hidden></p>
+  <form method="dialog" class="dialog-actions">
+    <button id="cancel-delete" autofocus>Cancel</button>
+    <button type="button" class="danger" id="confirm-delete">Delete take</button>
+  </form>
+</dialog>
+
+<template id="sensor-template">
+  <article class="sensor">
+    <header class="sensor-head"><h3><span class="sensor-title"></span> <small></small></h3><span class="signal">Waiting</span></header>
+    <div class="scope"><canvas width="54" height="42"></canvas><span class="scope-message">Waiting for depth</span></div>
+    <dl class="sensor-stats">
+      <div><dt>FPS</dt><dd data-key="fps">—</dd></div>
+      <div><dt>Frames</dt><dd data-key="count">0</dd></div>
+      <div><dt>Valid pixels</dt><dd data-key="valid">—</dd></div>
+      <div><dt>UDP missing</dt><dd data-key="missing">0</dd></div>
+      <div><dt>Board drops</dt><dd data-key="queue_dropped">0</dd></div>
+    </dl>
+  </article>
+</template>
+
+<script id="capture-geometry" type="application/json"><!-- capture geometry --></script>
+<script>
+  "use strict";
+
+  const get = id => document.getElementById(id);
+  const categoryNames = new Map(
+    Array.from(get('exercise').querySelectorAll('optgroup'), group => [group.dataset.category, group.label])
+  );
+  categoryNames.set('custom', 'Custom');
+  const WIDTH = 54, HEIGHT = 42, PIXELS = WIDTH * HEIGHT, INVALID = 12000;
+  const geometry = JSON.parse(get('capture-geometry').textContent);
+  const stitchFields = {
+    overlap_rows_px: get('stitch-overlap'), sensor_b_dx_px: get('stitch-shift'),
+    stitch_blend_mode: get('stitch-blend-mode'),
+  };
+  for (const [key, input] of Object.entries(stitchFields)) input.value = geometry[key];
+  const stitchCanvas = get('stitch-canvas');
+  const stitchContext = stitchCanvas.getContext('2d', { alpha: false });
+  const palettes = {
+    viridis: ['440154', '482878', '3e4989', '31688e', '26828e', '1f9e89', '35b779', '6ece58', 'b5de2b', 'fde725'],
+    inferno: ['000004', '1b0c41', '4a0c6b', '781c6d', 'a52c60', 'cf4446', 'ed6925', 'fb9b06', 'f7d13d', 'fcffa4'],
+  };
+  const colors = Object.fromEntries(Object.entries(palettes).map(([name, stops]) => {
+    const rgb = stops.map(hex => hex.match(/../g).map(channel => parseInt(channel, 16)));
+    return [name, Array.from({ length: 256 }, (_, i) => {
+      const position = i * (rgb.length - 1) / 255;
+      const low = Math.min(Math.floor(position), rgb.length - 2);
+      return rgb[low].map((channel, j) => Math.round(channel + (rgb[low + 1][j] - channel) * (position - low)));
+    })];
+  }));
+
+  const sensors = [['Sensor B', 'CN2 · ID 0'], ['Sensor A', 'Arduino · ID 1']].map(([name, connector]) => {
+    const tile = get('sensor-template').content.firstElementChild.cloneNode(true);
+    tile.querySelector('.sensor-title').textContent = name;
+    tile.querySelector('small').textContent = connector;
+    const canvas = tile.querySelector('canvas');
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute('aria-label', name + ' depth map');
+    get('sensors').append(tile);
+    return {
+      canvas, ctx: canvas.getContext('2d', { alpha: false }), depth: null, tsUs: null,
+      signal: tile.querySelector('.signal'), message: tile.querySelector('.scope-message'),
+      metrics: Object.fromEntries(Array.from(tile.querySelectorAll('[data-key]'), item => [item.dataset.key, item])),
+    };
+  });
+
+  let range = [300, 3000];
+  let server = { phase: 'idle', sensors: [], captured: [0, 0], elapsed: 0 };
+  let lastSaved = null;
+  let online = false, busy = false, countdownTimer = null, countdownRemaining = 0;
+  let pendingLabels = null, audio = null, selectedSession = null, deleting = false;
+
+  // Clockwise 90° matches np.rot90(depth, k=-1, axes=(-2, -1)).
+  function portraitDepth(depth, x, y) {
+    return depth[(HEIGHT - 1 - x) * WIDTH + y];
+  }
+
+  function isValidDepth(mm) {
+    return mm > 0 && mm < INVALID;
+  }
+
+  const DEPTH_BLEND_GATE_MM = 250;
+
+  function composeStitchPixel(a, b, row, overlap, mode) {
+    if (!isValidDepth(a)) return isValidDepth(b) ? b : INVALID;
+    if (!isValidDepth(b)) return a;
+    if (mode === 'seam_cut') return row < Math.floor(overlap / 2) ? a : b;
+    if (Math.abs(a - b) > DEPTH_BLEND_GATE_MM) return Math.min(a, b);
+    const weight = overlap === 1 ? 0.5 : row / (overlap - 1);
+    return a * (1 - weight) + b * weight;
+  }
+
+  function paintDepth(canvas, ctx, width, height, sample) {
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    if (!sample) return;
+    const [min, max] = range;
+    const map = colors[get('palette').value];
+    const invalidColor = get('highlight').checked ? [255, 116, 170] : [10, 17, 19];
+    const image = ctx.createImageData(width, height);
+    for (let i = 0; i < width * height; i++) {
+      const mm = sample(i % width, Math.floor(i / width));
+      const index = Math.min(255, Math.max(0, Math.round(255 * (mm - min) / (max - min))));
+      image.data.set(isValidDepth(mm) ? map[index] : invalidColor, 4 * i);
+      image.data[4 * i + 3] = 255;
+    }
+    ctx.putImageData(image, 0, 0);
+  }
+
+  function paint(sensor) {
+    const portrait = get('portrait').checked;
+    const { canvas, ctx, depth } = sensor;
+    const sample = depth && (portrait ? (x, y) => portraitDepth(depth, x, y) : (x, y) => depth[y * WIDTH + x]);
+    paintDepth(canvas, ctx, portrait ? HEIGHT : WIDTH, portrait ? WIDTH : HEIGHT, sample);
+  }
+
+  function paintStitch() {
+    const enabled = get('stitch').checked;
+    get('stitch-preview').hidden = !enabled;
+    if (!enabled) return;
+
+    const overlap = geometry.overlap_rows_px, dx = geometry.sensor_b_dx_px;
+    const width = HEIGHT - Math.abs(dx), height = 2 * WIDTH - overlap;
+    if (stitchCanvas.width !== width || stitchCanvas.height !== height) {
+      stitchCanvas.width = width;
+      stitchCanvas.height = height;
+      get('stitch-scope').style.aspectRatio = width + ' / ' + height;
+      get('stitch-dimension').textContent = width + ' × ' + height + ' px';
+    }
+    const [b, a] = sensors;
+    const live = online && server.sensors.length === 2 && server.sensors.every(sensor => sensor.connected);
+    const limit = geometry.max_pair_skew_ms;
+    const skewMs = Math.abs(a.tsUs - b.tsUs) / 1000;
+    const paired = live && a.depth && b.depth && skewMs <= limit;
+    const message = get('stitch-message');
+    get('stitch-seam').hidden = !paired;
+    if (!paired) {
+      stitchContext.clearRect(0, 0, stitchCanvas.width, stitchCanvas.height);
+      const reason = live ? 'Waiting for frames within ' + limit + ' ms' : 'Waiting for both sensors';
+      if (message.textContent !== reason) message.textContent = reason;
+      return;
+    }
+
+    const bStartRow = WIDTH - overlap, commonLeft = Math.max(0, dx);
+    const mode = geometry.stitch_blend_mode;
+    const seamRow = bStartRow + (mode === 'seam_cut' ? Math.floor(overlap / 2) : overlap / 2);
+    get('stitch-seam').style.top = (100 * seamRow / height) + '%';
+    paintDepth(stitchCanvas, stitchContext, width, height, (x, y) => {
+      const column = commonLeft + x;
+      if (y < bStartRow) return portraitDepth(a.depth, column, y);
+      const bottom = portraitDepth(b.depth, column - dx, y - bStartRow);
+      if (y >= WIDTH) return bottom;
+      const top = portraitDepth(a.depth, column, y);
+      return composeStitchPixel(top, bottom, y - bStartRow, overlap, mode);
+    });
+    if (message.textContent !== 'Sensor A above Sensor B') message.textContent = 'Sensor A above Sensor B';
+  }
+
+  function displaySettings() {
+    const min = get('range-min').valueAsNumber, max = get('range-max').valueAsNumber;
+    const valid = min >= 0 && min < max && max <= INVALID;
+    get('range-error').hidden = valid;
+    for (const id of ['range-min', 'range-max']) get(id).setAttribute('aria-invalid', String(!valid));
+    if (valid) range = [min, max];
+    get('legend-min').textContent = range[0] + ' mm';
+    get('legend-max').textContent = range[1] + ' mm';
+    const stops = palettes[get('palette').value].map(hex => '#' + hex);
+    get('legend-colors').style.background = 'linear-gradient(90deg, ' + stops.join(', ') + ')';
+    sensors.forEach(paint);
+    paintStitch();
+  }
+
+  function updateSensor(data) {
+    const sensor = sensors[data.id];
+    const hasFrames = data.count > 0;
+    sensor.signal.textContent = data.connected ? 'Streaming' : hasFrames ? 'Stale' : 'Waiting';
+    sensor.signal.dataset.tone = data.connected ? 'ready' : hasFrames ? 'warn' : '';
+    sensor.message.hidden = data.connected;
+    sensor.message.textContent = hasFrames ? 'Last received frame' : 'Waiting for depth';
+    for (const [key, element] of Object.entries(sensor.metrics)) {
+      element.textContent = key === 'valid' && !hasFrames ? '—' : key === 'fps' ? data.fps.toFixed(1) : data[key];
+    }
+    if (data.depth) {
+      const bytes = Uint8Array.from(atob(data.depth), char => char.charCodeAt(0));
+      const samples = new DataView(bytes.buffer);
+      sensor.depth = Uint16Array.from({ length: PIXELS }, (_, i) => samples.getUint16(i * 2, true));
+      sensor.tsUs = data.ts_us;
+      paint(sensor);
+    }
+  }
+
+  function duration(seconds) {
+    const tenths = Math.max(0, Math.floor(seconds * 10));
+    return String(Math.floor(tenths / 600)).padStart(2, '0') + ':' +
+           String(Math.floor(tenths / 10) % 60).padStart(2, '0') + '.' + tenths % 10;
+  }
+
+  function updateControls() {
+    const phase = countdownTimer !== null ? 'countdown' : server.phase;
+    const isIdle = phase === 'idle';
+    const phaseLabels = { idle: 'Ready', countdown: 'Starting', recording: 'Recording', saving: 'Saving', save_error: 'Save needed' };
+    const phaseBadge = get('phase');
+    phaseBadge.textContent = phaseLabels[phase];
+    phaseBadge.dataset.phase = phase;
+    const counts = isIdle && lastSaved ? lastSaved.counts : server.captured;
+    const elapsed = isIdle && lastSaved ? lastSaved.duration : server.elapsed;
+    get('timer').textContent = phase === 'countdown' ? String(countdownRemaining) : duration(elapsed);
+    get('captured-b').textContent = counts[0];
+    get('captured-a').textContent = counts[1];
+    get('start').disabled = busy || !online || !isIdle || !server.sensors.some(data => data.connected);
+    get('stop').disabled = busy || (phase !== 'countdown' && (!online || !['recording', 'save_error'].includes(phase)));
+    get('stop').textContent = phase === 'countdown' ? 'Cancel Countdown' : phase === 'save_error' ? 'Retry Save' : 'Stop Recording';
+    get('label-fields').disabled = busy || !isIdle;
+    get('portrait').disabled = busy || !isIdle;
+    for (const input of Object.values(stitchFields)) input.disabled = busy || !isIdle;
+  }
+
+  function status(text, tone = '') {
+    const message = get('form-message');
+    message.textContent = text;
+    message.dataset.tone = tone;
+  }
+
+  function updatePrediction(inference) {
+    const panel = get('prediction-panel');
+    panel.hidden = !inference;
+    if (!inference) return;
+    const { prediction, status, paired_frames, window_frames, provider } = inference;
+    const headline = get('prediction-main');
+    const providerLabel = get('prediction-provider');
+    const detail = get('prediction-detail');
+    const label = value => value.replaceAll('_', ' ');
+    const percent = value => (100 * value).toFixed(1) + '%';
+    const providerName = provider.replace('ExecutionProvider', '');
+    if (providerLabel.textContent !== providerName) providerLabel.textContent = providerName;
+    headline.dataset.ready = Boolean(prediction);
+    const messages = {
+      waiting: 'Waiting for both sensors',
+      warming_up: 'Collecting paired frames (' + paired_frames + ' / ' + window_frames + ')',
+      error: 'Inference error. See the server log.',
+      disconnected: 'Server disconnected',
+    };
+    const title = prediction
+      ? label(prediction.smoothed_prediction) + ' · ' + percent(prediction.confidence)
+      : messages[status];
+    if (headline.textContent !== title) headline.textContent = title;
+    const summary = prediction
+      ? 'Raw ' + label(prediction.raw_prediction) + ' · ' + prediction.inference_ms.toFixed(1) + ' ms · Top 3 ' +
+        prediction.top3.map(item => label(item.label) + ' ' + percent(item.probability)).join(' / ')
+      : '';
+    if (detail.textContent !== summary) detail.textContent = summary;
+  }
+
+  const exerciseName = slug => slug.replace(/[_-]+/g, ' ').replace(/^./, char => char.toUpperCase());
+  const npuNumber = new Intl.NumberFormat();
+  let lastNpuView;
+  let lastNpuHistory;
+
+  function updateOnboardNpu(npu, disconnected = false) {
+    const view = JSON.stringify([npu, disconnected]);
+    if (view === lastNpuView) return;
+    lastNpuView = view;
+    const { prediction, history = [], stale, mode } = npu ?? {};
+    const live = !disconnected && Boolean(npu?.connected);
+    const signal = get('onboard-state');
+    const status = disconnected ? 'Server disconnected' : live ? 'Live' : stale ? 'Stale' : 'Waiting for UART';
+    if (signal.textContent !== status) signal.textContent = status;
+    signal.dataset.tone = live ? 'ready' : (disconnected || stale) ? 'warn' : '';
+    get('onboard-panel').dataset.connected = live;
+    const headline = get('onboard-label');
+    const name = prediction ? exerciseName(prediction.class_name) : 'Waiting for prediction';
+    if (headline.textContent !== name) headline.textContent = name;
+    headline.dataset.predicted = Boolean(prediction);
+    headline.dataset.live = live;
+    const holding = mode === 'hold';
+    const metric = get('onboard-reps-label');
+    const metricLabel = holding ? 'Hold time' : 'Reps';
+    if (metric.textContent !== metricLabel) metric.textContent = metricLabel;
+    const value = holding ? prediction?.hold_s : prediction?.reps;
+    const reps = get('onboard-reps');
+    const valueText = Number.isFinite(value) ? holding ? value.toFixed(1) + ' s' : npuNumber.format(value) : '—';
+    if (reps.textContent !== valueText) reps.textContent = valueText;
+    get('onboard-progress').value = prediction?.prob ?? 0;
+    get('onboard-confidence').textContent = prediction ? (prediction.prob * 100).toFixed(1) + '%' : '—';
+    get('onboard-infer').textContent = prediction ? prediction.infer_ms.toFixed(1) + ' ms' : '—';
+    get('onboard-window').textContent = prediction ? npuNumber.format(prediction.win) : '—';
+    get('onboard-drops').textContent = prediction ? prediction.dropped + ' / ' + prediction.queue_drops : '—';
+    get('onboard-heap').textContent = prediction
+      ? npuNumber.format(prediction.heap_peak) + ' / ' + npuNumber.format(prediction.heap_capacity) + ' B' : '—';
+
+    const historyKey = JSON.stringify(history);
+    if (historyKey !== lastNpuHistory) {
+      lastNpuHistory = historyKey;
+      get('onboard-history').hidden = !history.length;
+      get('onboard-transitions').replaceChildren(...history.map(entry => {
+        const item = document.createElement('li');
+        item.textContent = exerciseName(entry.class_name) + ' · #' + npuNumber.format(entry.win);
+        return item;
+      }));
+    }
+  }
+
+  function connect() {
+    const socket = new WebSocket('ws://' + location.host + '/ws');
+    socket.onmessage = event => {
+      const previousPhase = server.phase;
+      online = true;
+      server = JSON.parse(event.data);
+      get('source').textContent = server.source === 'mock' ? 'Mock source' : 'Ethernet source';
+      get('source').dataset.tone = server.sensors.some(data => data.connected) ? 'ready' : 'warn';
+      const error = get('source-error');
+      error.textContent = server.source_error;
+      error.hidden = !server.source_error;
+      server.sensors.forEach(updateSensor);
+      updatePrediction(server.inference);
+      updateOnboardNpu(server.onboard_npu);
+      paintStitch();
+      updateControls();
+      if (server.phase === 'idle' && previousPhase !== 'idle' && !busy) refreshSessions();
+    };
+    socket.onclose = () => {
+      online = false;
+      if (countdownTimer !== null) cancelCountdown('Disconnected. Countdown canceled.');
+      get('source').textContent = 'Server disconnected · reconnecting';
+      get('source').dataset.tone = 'warn';
+      if (server.inference) updatePrediction({ ...server.inference, status: 'disconnected', prediction: null });
+      updateOnboardNpu(server.onboard_npu, true);
+      sensors.forEach(sensor => {
+        sensor.signal.textContent = 'Disconnected';
+        sensor.signal.dataset.tone = 'warn';
+        sensor.message.hidden = false;
+        sensor.message.textContent = sensor.depth ? 'Last received frame' : 'Waiting for depth';
+      });
+      paintStitch();
+      updateControls();
+      setTimeout(connect, 1000);
+    };
+  }
+
+  async function api(path, body) {
+    const response = await fetch(path, body === undefined ? {} : {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(typeof error.detail === 'string' ? error.detail : 'Request failed. Try again.');
+    }
+    return response.json();
+  }
+
+  function prepareAudio() {
+    try {
+      if (!audio && window.AudioContext) audio = new AudioContext();
+      if (audio?.state === 'suspended') audio.resume().catch(() => {});
+    } catch {
+      audio = null;
+    }
+  }
+
+  function beep(frequency) {
+    if (!audio || audio.state !== 'running') return;
+    const oscillator = audio.createOscillator(), gain = audio.createGain(), now = audio.currentTime;
+    oscillator.frequency.value = frequency;
+    gain.gain.setValueAtTime(.1, now);
+    gain.gain.exponentialRampToValueAtTime(.001, now + .18);
+    oscillator.connect(gain).connect(audio.destination);
+    oscillator.start(now);
+    oscillator.stop(now + .18);
+  }
+
+  function cancelCountdown(message) {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+    pendingLabels = null;
+    status(message);
+    updateControls();
+  }
+
+  async function beginRecording(labels) {
+    busy = true;
+    lastSaved = null;
+    get('qa-result').hidden = true;
+    status('Starting recording…');
+    updateControls();
+    try {
+      await api('/api/record/start', labels);
+      if (server.phase === 'idle') Object.assign(server, { phase: 'recording', elapsed: 0, captured: [0, 0] });
+      beep(740);
+      status('');
+    } catch (error) {
+      status(error.message, 'error');
+    } finally {
+      busy = false;
+      updateControls();
+    }
+  }
+
+  function start(event) {
+    event.preventDefault();
+    if (get('start').disabled) return;
+    for (const input of Object.values(stitchFields)) {
+      if (!input.reportValidity()) return;
+    }
+
+    const person = get('person'), exercise = get('exercise'), custom = get('custom-exercise');
+    const activeFields = exercise.value === 'custom' ? [person, custom] : [person];
+    for (const input of activeFields) {
+      const valid = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$/.test(input.value.trim());
+      input.setAttribute('aria-invalid', String(!valid));
+      if (!valid) {
+        status('Enter a name using letters, numbers, spaces, underscores, or hyphens.', 'error');
+        input.focus();
+        return;
+      }
+    }
+    try { localStorage.setItem('vl53l9-person', person.value.trim()); } catch {}
+    const group = exercise.selectedOptions[0].closest('optgroup');
+    const labels = {
+      person: person.value.trim(), category: group?.dataset.category ?? 'custom',
+      exercise: exercise.value === 'custom' ? custom.value.trim() : exercise.value,
+      notes: get('notes').value, portrait_view: get('portrait').checked,
+      overlap_rows_px: stitchFields.overlap_rows_px.valueAsNumber,
+      sensor_b_dx_px: stitchFields.sensor_b_dx_px.valueAsNumber,
+      stitch_blend_mode: stitchFields.stitch_blend_mode.value,
+    };
+    prepareAudio();
+    const seconds = Number(get('countdown').value);
+    if (!seconds) {
+      beginRecording(labels);
+      return;
+    }
+    pendingLabels = labels;
+    countdownRemaining = seconds;
+    const deadline = performance.now() + seconds * 1000;
+    status('Recording starts after the countdown.');
+    countdownTimer = setInterval(() => {
+      countdownRemaining = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
+      if (countdownRemaining === 0) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+        const next = pendingLabels;
+        pendingLabels = null;
+        beginRecording(next);
+      }
+      updateControls();
+    }, 75);
+    updateControls();
+  }
+
+  async function stop() {
+    if (get('stop').disabled) return;
+    if (countdownTimer !== null) {
+      cancelCountdown('Countdown canceled.');
+      return;
+    }
+    prepareAudio();
+    busy = true;
+    status('Saving take…');
+    updateControls();
+    try {
+      const take = await api('/api/record/stop', {});
+      lastSaved = { counts: [take.sensor_b_frames, take.sensor_a_frames], duration: take.duration_s };
+      server.phase = 'idle';
+      beep(392);
+      status('Saved ' + take.person + ' / ' + take.exercise + '.', 'ready');
+      showQA(take.qa_summary);
+      await refreshSessions();
+    } catch (error) {
+      status(error.message, 'error');
+    } finally {
+      busy = false;
+      updateControls();
+    }
+  }
+
+  function cell(row, value, className = '') {
+    const td = row.insertCell();
+    td.textContent = value;
+    td.className = className;
+    return td;
+  }
+
+  function setQABadge(badge, summary) {
+    const warning = summary.status === 'warn';
+    badge.textContent = warning ? 'Warn' : 'Pass';
+    badge.dataset.tone = warning ? 'warn' : 'ready';
+  }
+
+  function showQA(summary) {
+    get('qa-result').hidden = !summary;
+    if (!summary) return;
+    setQABadge(get('qa-status'), summary);
+    const format = (value, unit = '') => value == null ? '—' : Number(value).toFixed(2).replace(/\.?0+$/, '') + unit;
+    const b = summary.sensors.sensor_b, a = summary.sensors.sensor_a;
+    get('qa-pairs').textContent = summary.paired_frames;
+    get('qa-skew').textContent = format(summary.median_skew_ms, ' ms') + ' / ' + format(summary.max_skew_ms, ' ms');
+    get('qa-fps').textContent = format(b.effective_fps) + ' / ' + format(a.effective_fps);
+    get('qa-valid').textContent = format(b.valid_pixel_pct, '%') + ' / ' + format(a.valid_pixel_pct, '%');
+    const labels = {
+      udp_drop: 'UDP or sensor frame drops',
+      crc_error: 'CRC errors',
+      capture_write_error: 'Capture write error',
+      skew_over_limit: summary.out_of_window_frames + ' frames exceeded ' + geometry.max_pair_skew_ms + ' ms skew',
+      missing_sensor: 'A sensor had no recorded frames',
+    };
+    const warnings = get('qa-warnings');
+    warnings.textContent = summary.warnings.map(warning => labels[warning]).filter(Boolean).join(' · ');
+    warnings.hidden = !warnings.textContent;
+  }
+
+  async function refreshSessions() {
+    const output = get('session-rows'), empty = get('empty-sessions'), error = get('list-error');
+    try {
+      const sessions = await api('/api/sessions');
+      const rows = document.createDocumentFragment();
+      for (const take of sessions) {
+        const row = document.createElement('tr');
+        cell(row, new Date(take.started_at).toLocaleString());
+        cell(row, take.person);
+        cell(row, categoryNames.get(take.category) ?? take.category);
+        const exercise = cell(row, take.exercise);
+        if (take.notes) {
+          const note = document.createElement('span');
+          note.className = 'note';
+          note.textContent = take.notes;
+          exercise.append(note);
+        }
+        cell(row, duration(Number(take.duration_s)), 'numeric');
+        cell(row, take.sensor_b_frames + ' / ' + take.sensor_a_frames, 'numeric');
+        cell(row, take.source === 'mock' ? 'Mock' : 'Ethernet');
+        const qa = cell(row, '—');
+        if (take.qa_summary) {
+          const badge = document.createElement('span');
+          badge.className = 'qa-badge';
+          setQABadge(badge, take.qa_summary);
+          qa.replaceChildren(badge);
+        } else {
+          qa.title = 'No QA summary for this take';
+        }
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'danger';
+        button.textContent = 'Delete';
+        button.setAttribute('aria-label', 'Delete ' + take.person + ' ' + take.exercise + ' take');
+        button.onclick = () => openDelete(take);
+        row.insertCell().append(button);
+        rows.append(row);
+      }
+      output.replaceChildren(rows);
+      error.hidden = true;
+      get('session-table').hidden = sessions.length === 0;
+      get('session-count').textContent = sessions.length + (sessions.length === 1 ? ' take' : ' takes');
+      empty.hidden = sessions.length > 0;
+      empty.textContent = 'Saved takes will appear here.';
+    } catch (failure) {
+      empty.hidden = true;
+      error.hidden = false;
+      error.textContent = 'Could not load saved takes. ' + failure.message;
+    }
+  }
+
+  const dialog = get('delete-dialog');
+  function openDelete(take) {
+    selectedSession = take;
+    get('delete-description').textContent = 'Permanently remove ' + take.person + ' / ' + take.exercise +
+      ' from ' + new Date(take.started_at).toLocaleString() + ' and remove its manifest entry.';
+    get('delete-error').hidden = true;
+    dialog.showModal();
+    get('cancel-delete').focus();
+  }
+
+  get('confirm-delete').onclick = async () => {
+    deleting = true;
+    get('confirm-delete').disabled = true;
+    get('cancel-delete').disabled = true;
+    try {
+      await api('/api/sessions/delete', { id: selectedSession.id });
+      dialog.close();
+      await refreshSessions();
+      get('session-title').setAttribute('tabindex', '-1');
+      get('session-title').focus();
+    } catch (error) {
+      get('delete-error').textContent = error.message;
+      get('delete-error').hidden = false;
+    } finally {
+      deleting = false;
+      get('confirm-delete').disabled = false;
+      get('cancel-delete').disabled = false;
+    }
+  };
+  dialog.addEventListener('cancel', event => { if (deleting) event.preventDefault(); });
+
+  for (const id of ['palette', 'range-min', 'range-max', 'highlight', 'portrait', 'stitch']) {
+    get(id).addEventListener('input', displaySettings);
+  }
+  for (const [key, input] of Object.entries(stitchFields)) {
+    input.addEventListener('input', () => {
+      if (input.validity.valid) {
+        geometry[key] = input.type === 'number' ? input.valueAsNumber : input.value;
+        paintStitch();
+      }
+    });
+  }
+  get('exercise').addEventListener('change', () => {
+    get('custom-label').hidden = get('exercise').value !== 'custom';
+    if (!get('custom-label').hidden) get('custom-exercise').focus();
+  });
+  for (const id of ['person', 'custom-exercise']) {
+    get(id).addEventListener('input', () => get(id).removeAttribute('aria-invalid'));
+  }
+  get('labels').addEventListener('submit', start);
+  get('stop').addEventListener('click', stop);
+  document.addEventListener('keydown', event => {
+    if (event.code !== 'Space' || event.repeat || event.isComposing || dialog.open ||
+        event.target.closest('input, textarea, select, button, [contenteditable]')) return;
+    if (get('start').disabled && get('stop').disabled) return;
+    event.preventDefault();
+    if (!get('stop').disabled) stop();
+    else get('labels').requestSubmit();
+  });
+
+  try { get('person').value = localStorage.getItem('vl53l9-person') || 'person_1'; } catch {}
+  displaySettings();
+  refreshSessions();
+  connect();
+</script>
+</body>
+</html>
